@@ -1,0 +1,419 @@
+// Copyright (C) 2026 Xyragen
+// Proprietary Software
+// All Rights Reserved.
+//
+// Use of this software is permitted only as authorized
+// under an applicable license agreement.
+//
+// Unauthorized copying, modification, or redistribution
+// of the source code is prohibited.
+
+const std = @import("std");
+const diag = @import("diag.zig");
+const compiler = @import("compiler.zig");
+
+test {
+    _ = @import("lexer.zig");
+    _ = @import("preprocess.zig");
+    _ = @import("parser.zig");
+    _ = @import("sema.zig");
+    _ = @import("codegen.zig");
+}
+
+fn compileSource(arena: std.mem.Allocator, src: []const u8) ![]const u8 {
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    return compiler.compile(arena, "test.asl", src, null, &rep);
+}
+
+fn expectCompileError(src: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    const result = compiler.compile(arena_state.allocator(), "test.asl", src, null, &rep);
+    try std.testing.expectError(error.CompileError, result);
+    try std.testing.expect(rep.errors > 0);
+}
+
+fn compileOk(arena: std.mem.Allocator, src: []const u8) ![]const u8 {
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    const out = try compiler.compile(arena, "test.asl", src, null, &rep);
+    try std.testing.expectEqual(@as(u32, 0), rep.errors);
+    return out;
+}
+
+test "vertex and fragment entry points" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\
+        \\struct VertexIn {
+        \\    [[attribute(0)]] float3 position;
+        \\    [[attribute(1)]] float2 uv;
+        \\};
+        \\
+        \\struct VertexOut {
+        \\    float4 position [[position]];
+        \\    float2 uv;
+        \\};
+        \\
+        \\vertex VertexOut vertexMain(VertexIn in [[stage_in]],
+        \\                            constant float4x4& mvp [[buffer(0)]]) {
+        \\    VertexOut out;
+        \\    out.position = mvp * float4(in.position, 1.0);
+        \\    out.uv = in.uv;
+        \\    return out;
+        \\}
+        \\
+        \\fragment float4 fragmentMain(VertexOut in [[stage_in]],
+        \\                             texture2d<float> tex [[texture(0)]],
+        \\                             sampler samp [[sampler(0)]]) {
+        \\    float4 color = tex.sample(samp, in.uv);
+        \\    return color * 0.5 + 0.5;
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "#include <metal_stdlib>") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "#include <metal_stdlib>"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "using namespace metal;"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "vertex VertexOut vertexMain(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "constant float4x4& mvp [[buffer(0)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "fragment float4 fragmentMain(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "texture2d<float> tex [[texture(0)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[[stage_in]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "tex.sample(samp, in.uv)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float4 position [[position]];") != null);
+}
+
+test "compute kernel with textures, buffers and atomics" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\kernel void compute(texture2d<float, access::read> input [[texture(0)]],
+        \\                    device float* output [[buffer(0)]],
+        \\                    device atomic_uint* counter [[buffer(1)]],
+        \\                    uint gid [[thread_position_in_grid]]) {
+        \\    float v = input.read(uint2(gid, 0), 0).x;
+        \\    output[gid] = v * 2.0;
+        \\    atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "kernel void compute(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "texture2d<float, access::read> input [[texture(0)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "device float* output [[buffer(0)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "device atomic_uint* counter [[buffer(1)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "uint gid [[thread_position_in_grid]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "atomic_fetch_add_explicit(counter, 1, memory_order_relaxed)") != null);
+}
+
+test "preprocessor macros and conditionals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\#define SCALE 2.0
+        \\#define MUL(a, b) ((a) * (b))
+        \\#if defined(USE_TINT)
+        \\#define BIAS 0.25
+        \\#else
+        \\#define BIAS 0.0
+        \\#endif
+        \\float helper(float x) {
+        \\    return MUL(x, SCALE) + BIAS;
+        \\}
+        \\#if 1 + 1 == 2
+        \\float two(float x) { return x * 2.0; }
+        \\#endif
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return x * 2.0 + 0.0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float two(float x)") != null);
+}
+
+test "structs with nested arrays and swizzles" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\struct Light {
+        \\    float3 direction;
+        \\    half intensity;
+        \\};
+        \\struct Scene {
+        \\    Light lights[4];
+        \\    float4x4 viewProjection;
+        \\};
+        \\float3 shade(constant Scene& scene [[buffer(0)]], uint i) {
+        \\    float3 d = scene.lights[i].direction;
+        \\    float4 p = scene.viewProjection * float4(d, 1.0);
+        \\    return p.xyz * float(scene.lights[i].intensity) + float3(0.1, 0.2, 0.3);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "struct Scene") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Light lights[4];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return p.xyz * float(scene.lights[i].intensity)") != null);
+}
+
+test "control flow statements" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\float accumulate(device float* data [[buffer(0)]], constant uint& count [[buffer(1)]]) {
+        \\    float sum = 0.0;
+        \\    for (uint i = 0; i < count; i++) {
+        \\        float v = data[i];
+        \\        if (v < 0.0) {
+        \\            continue;
+        \\        } else if (v > 10.0) {
+        \\            break;
+        \\        }
+        \\        switch (int(v)) {
+        \\        case 0:
+        \\            sum += 1.0;
+        \\            break;
+        \\        case 1:
+        \\            sum += 2.0;
+        \\            break;
+        \\        default:
+        \\            sum += v;
+        \\            break;
+        \\        }
+        \\    }
+        \\    uint n = 0;
+        \\    while (n < 3) {
+        \\        sum *= 2.0;
+        \\        n++;
+        \\    }
+        \\    do {
+        \\        sum += 1.0;
+        \\    } while (sum < 100.0);
+        \\    return sum;
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "for (uint i = 0; i < count; i++) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "switch (int(v)) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "case 0:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "while (sum < 100.0);") != null);
+}
+
+test "enums aliases and constants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\using Color = float4;
+        \\enum Mode { FAST = 1, FANCY = 2 };
+        \\constant int N = 4;
+        \\float4 tint(Color c, constant float4* palette [[buffer(0)]]) {
+        \\    float4 total = float4(0.0);
+        \\    for (int i = 0; i < N; ++i) {
+        \\        total += palette[i] * c;
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "using Color = float4;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "enum Mode {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "constant int N = 4;") != null);
+}
+
+test "rejects unknown type" {
+    try expectCompileError("void f() { Unknown x; }");
+}
+
+test "rejects undeclared identifier" {
+    try expectCompileError("float f(float x) { return x + missing; }");
+}
+
+test "rejects type mismatch in assignment" {
+    try expectCompileError("void f() { float3 v = float3(1.0); v = 2; }");
+}
+
+test "rejects swizzle out of range" {
+    try expectCompileError("float f(float3 v) { return v.w; }");
+}
+
+test "rejects duplicate swizzle assignment" {
+    try expectCompileError("void f() { float4 v = float4(0.0); v.xx = float2(1.0); }");
+}
+
+test "rejects assignment to const" {
+    try expectCompileError("float f(const float x) { x = 2.0; return x; }");
+}
+
+test "rejects vector size mismatch" {
+    try expectCompileError("float3 f(float2 a, float3 b) { return a + b; }");
+}
+
+test "rejects entry point parameter without binding" {
+    try expectCompileError("fragment float4 f(float4 x) { return x; }");
+}
+
+test "rejects duplicate buffer index" {
+    try expectCompileError(
+        \\kernel void k(device float* a [[buffer(0)]], device float* b [[buffer(0)]]) {
+        \\    a[0] = b[0];
+        \\}
+    );
+}
+
+test "rejects kernel with non void return" {
+    try expectCompileError("kernel float k(uint gid [[thread_position_in_grid]]) { return 0.0; }");
+}
+
+test "rejects wrong math argument count" {
+    try expectCompileError("float f(float x) { return clamp(x, 0.0); }");
+}
+
+test "rejects recursive struct by value" {
+    try expectCompileError(
+        \\struct Node { Node next; };
+        \\void f() {}
+    );
+}
+
+test "rejects non constant array size" {
+    try expectCompileError("void f(float n) { float a[n]; }");
+}
+
+test "rejects unterminated conditional" {
+    try expectCompileError(
+        \\#if 1
+        \\float f() { return 1.0; }
+    );
+}
+
+test "rejects unknown attribute" {
+    try expectCompileError(
+        \\struct S { float4 p [[not_a_real_attribute]]; };
+        \\void f() {}
+    );
+}
+
+test "rejects stage_in member without attribute in vertex struct" {
+    try expectCompileError(
+        \\struct In { float3 p; };
+        \\vertex float4 v(In in [[stage_in]]) { return float4(in.p, 1.0); }
+    );
+}
+
+test "rejects texture read on write only texture" {
+    try expectCompileError(
+        \\kernel void k(texture2d<float, access::write> t [[texture(0)]],
+        \\              uint gid [[thread_position_in_grid]]) {
+        \\    float4 v = t.read(uint2(gid, 0));
+        \\    t.write(v, uint2(gid, 0));
+        \\}
+    );
+}
+
+test "rejects wrong stage helper call" {
+    try expectCompileError(
+        \\float helper(float x) { return x; }
+        \\void f() { helper(1.0, 2.0); }
+    );
+}
+
+test "sampler state declaration" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\constexpr sampler linearSampler(coord::normalized,
+        \\                                address::clamp_to_edge,
+        \\                                filter::linear);
+        \\float4 sampleIt(texture2d<float> tex, sampler s, float2 uv) {
+        \\    return tex.sample(s, uv);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "constexpr sampler linearSampler = sampler(coord::normalized, address::clamp_to_edge, filter::linear);") != null);
+}
+
+test "entry point attribute syntax" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\[[vertex]] float4 vmain(uint vid [[vertex_id]]) {
+        \\    return float4(float(vid), 0.0, 0.0, 1.0);
+        \\}
+        \\[[kernel]] void kmain(uint gid [[thread_position_in_grid]]) {
+        \\    if (gid == 0) { return; }
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vertex float4 vmain(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "kernel void kmain(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[[vertex]]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[[kernel]]") == null);
+}
+
+test "boolean vector operators and any all" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\bool check(float4 a, float4 b) {
+        \\    bool4 both = (a > 0.0) & (b > 0.0);
+        \\    bool4 either = (a < 0.0) | (b < 0.0);
+        \\    return all(both) && any(either);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bool4 both = a > 0.0 & b > 0.0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return all(both) && any(either);") != null);
+}
+
+test "include loader resolves quoted includes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const TestLoader = struct {
+        fn load(ctx: *anyopaque, alloc: std.mem.Allocator, including_file: []const u8, path: []const u8) ?[]const u8 {
+            _ = ctx;
+            _ = including_file;
+            if (std.mem.endsWith(u8, path, "common.asl")) {
+                return alloc.dupe(u8, "struct Pair { float a; float b; };\n") catch null;
+            }
+            return null;
+        }
+    };
+    var ctx: u8 = 0;
+    const loader = compiler.IncludeLoader{ .ctx = &ctx, .loadFn = TestLoader.load };
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    const src =
+        \\#include "common.asl"
+        \\float sum(Pair p) { return p.a + p.b; }
+    ;
+    const out = try compiler.compile(arena, "shaders/main.asl", src, loader, &rep);
+    try std.testing.expect(std.mem.indexOf(u8, out, "struct Pair {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float sum(Pair p) {") != null);
+}
+
+test "nested vector and matrix templates" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\float test(vec<float, 3> a, mat<float, 3, 3> m) {
+        \\    vec<float, 3> r = m * a;
+        \\    return dot(r, a);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float test(vec<float, 3> a, mat<float, 3, 3> m) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec<float, 3> r = m * a;") != null);
+}
