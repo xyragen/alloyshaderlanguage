@@ -178,6 +178,8 @@ const Prep = struct {
     disabled: std.ArrayList([]const u8) = .empty,
     loader: ?IncludeLoader,
     depth: u32 = 0,
+    onceFiles: std.AutoHashMap(u32, void),
+    doneOnce: std.AutoHashMap(u32, void),
     map: diag.SourceMap = .{},
 
     fn init(alloc: std.mem.Allocator, rep: *diag.Reporter, loader: ?IncludeLoader) Prep {
@@ -186,6 +188,8 @@ const Prep = struct {
             .rep = rep,
             .macros = std.StringHashMap(Macro).init(alloc),
             .loader = loader,
+            .onceFiles = std.AutoHashMap(u32, void).init(alloc),
+            .doneOnce = std.AutoHashMap(u32, void).init(alloc),
         };
     }
 
@@ -407,14 +411,21 @@ const Prep = struct {
                     try self.files.append(self.alloc, .{ .name = resolved, .text = src });
                 }
                 try self.emitLine(fileIdx, lineNo, "");
+                if (self.doneOnce.contains(incIdx.?)) return;
                 self.depth += 1;
                 try self.processFile(incIdx.?, src);
                 self.depth -= 1;
+                if (self.onceFiles.contains(incIdx.?)) try self.doneOnce.put(incIdx.?, {});
                 return;
             }
             return self.failLine(fileIdx, lineNo, 1, "expected file name after #include", .{});
         }
         if (std.mem.eql(u8, dname, "pragma")) {
+            if (std.mem.eql(u8, rest, "once")) {
+                try self.onceFiles.put(fileIdx, {});
+                try self.emitLine(fileIdx, lineNo, "");
+                return;
+            }
             try self.emitLine(fileIdx, lineNo, trimSpace(line));
             return;
         }
