@@ -722,14 +722,16 @@ test "glsl compute kernel buffers textures and atomics" {
     try std.testing.expect(std.mem.indexOf(u8, out, "compute(gl_GlobalInvocationID.x);") != null);
 }
 
-test "glsl rejects multiple entry points and helper pointers" {
+test "glsl rejects multiple entry points and pointer locals" {
     try expectGlslError(
         \\vertex float4 v() { return float4(0.0); }
         \\fragment float4 f() { return float4(1.0); }
     , null);
     try expectGlslError(
-        \\float first(device float* d) { return d[0]; }
-        \\fragment float4 frag(device float* d [[buffer(0)]]) { return float4(first(d)); }
+        \\fragment float4 frag(device float* d [[buffer(0)]]) {
+        \\    device float* p = d;
+        \\    return float4(p[0]);
+        \\}
     , null);
 }
 
@@ -771,4 +773,116 @@ test "nested vector and matrix templates" {
     const out = try compileOk(arena, src);
     try std.testing.expect(std.mem.indexOf(u8, out, "float test(vec<float, 3> a, mat<float, 3, 3> m) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "vec<float, 3> r = m * a;") != null);
+}
+
+test "glsl specialises pointer helper parameters per buffer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\struct Item { float value; float3 pos; };
+        \\float fetch(device Item* items, uint i) {
+        \\    return items[i].value + items->value * 0.5 + items[i].pos.y;
+        \\}
+        \\void writeAt(device float* out, uint i, float v) {
+        \\    out[i] = v;
+        \\}
+        \\void write2(device float* out, uint i, float v) {
+        \\    writeAt(out + i, 0, v);
+        \\    *out = v;
+        \\}
+        \\void saxpy(device float* y, device float* x, uint i, float a) {
+        \\    y[i] = a * x[i] + y[i];
+        \\}
+        \\kernel void k(device Item* items [[buffer(0)]], device float* out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+        \\    float v = fetch(items, gid);
+        \\    writeAt(out, gid, v);
+        \\    write2(out + 4, gid, v);
+        \\    saxpy(out, out + 8, gid, 2.0);
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "int _alloyBase_items, uint i") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "items[_alloyBase_items + int(i)].value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "items[_alloyBase_items].value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "out_[_alloyBase_out_ + int(i)] = v;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(_alloyBase_out_ + int(i))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "int _alloyBase_y, int _alloyBase_x, uint i, float a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "_saxpy(0, int(8), gid, 2.0)") != null);
+}
+
+test "glsl atomic compare exchange and signed atomics" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\kernel void k(device atomic_int* c [[buffer(0)]], device int* out [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+        \\    int old = atomic_fetch_add_explicit(&c[1], -2, memory_order_relaxed);
+        \\    int expected = 0;
+        \\    bool ok = atomic_compare_exchange_weak_explicit(&c[1], &expected, 5, memory_order_relaxed, memory_order_relaxed);
+        \\    out[gid] = old + (ok ? expected : 0);
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bool alloyAtomicCAS(int old, inout int expected)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alloyAtomicCAS(atomicCompSwap(c[int(1)], expected, int(5)), expected)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "atomicAdd(c[int(1)], int(-2))") != null);
+}
+
+test "glsl restores block and for loop scopes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\fragment float4 frag(float4 pos [[position]]) {
+        \\    float x = 1.0;
+        \\    {
+        \\        int x = 2;
+        \\        pos.x += float(x);
+        \\    }
+        \\    auto z = x;
+        \\    for (int i = 0; i < 2; ++i) { float q = float(i); pos.y += q; }
+        \\    return float4(z, 0.0, 0.0, 1.0);
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "}\n    float z = x;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float q = float(i);") != null);
+}
+
+test "glsl brace constructors enum class and return" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\enum class Mode : uint { Off = 0, On = 1 };
+        \\struct FragOut { float4 color [[color(0)]]; };
+        \\fragment FragOut frag(float4 p [[position]]) {
+        \\    Mode m = Mode::On;
+        \\    return FragOut{ m == Mode::On ? float4(1.0) : float4{0.0, 0.5, 0.25, 1.0} };
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "const uint Mode_Off = 0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "const uint Mode_On = 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return FragOut(m == Mode_On ? vec4(1.0) : vec4(0.0, 0.5, 0.25, 1.0));") != null);
+}
+
+test "glsl depth compare array textures and isfinite" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\kernel void k(depth2d_array<float> arr [[texture(0)]], depthcube<float> cube [[texture(1)]], sampler s [[sampler(0)]], device float4* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    float a = arr.sample_compare(s, float2(0.5), 1, 0.4);
+        \\    float b = cube.sample_compare(s, float3(0.1, 0.2, 0.3), 0.4);
+        \\    float4 v = float4(a, b, 0.0, 1.0);
+        \\    bool4 ok = isfinite(v);
+        \\    out[gid] = ok.x ? v : float4(0.0);
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "texture(sampler2DArrayShadow(arr, s), vec4(vec2(0.5), float(1), 0.4))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "texture(samplerCubeShadow(cube, s), vec4(vec3(0.1, 0.2, 0.3), 0.4))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "equal(not(isnan(v)), not(isinf(v)))") != null);
 }

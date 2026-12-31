@@ -61,9 +61,16 @@ desktop OpenGL 4.5 after removing the `set` layout qualifiers.
   Vulkan 1.1 or newer (SPIR-V 1.3). Validate with
   `glslangValidator --target-env vulkan1.1 -V ...`.
 - `half` values map to `float` because GLSL 450 has no half scalar type.
-- Helper functions must not take pointer parameters. Entry point buffer
-  pointers are lowered to SSBO members instead. Pointer locals, pointer
-  arithmetic and static local variables are reported as GLSL target errors.
+- Entry point buffer pointers become SSBO arrays. Helper pointer parameters
+  are specialised per buffer: the function keeps its normal parameters and
+  gets an extra integer base offset parameter for each pointer. Calls may pass
+  a buffer parameter, a buffer plus an offset, or the address of a buffer
+  element, for example `helper(data)`, `helper(data + 4)` or `helper(&data[i])`.
+  Helpers with pointer parameters can call other pointer helpers.
+- Pointer locals, pointer-to-pointer parameters and static local variables are
+  reported as GLSL target errors. A pointer argument to a helper must come
+  from an entry point buffer parameter or from another specialised pointer
+  parameter.
 - Buffer blocks use `std430` for storage and `std140` for uniform references.
 
 ## Language notes
@@ -72,7 +79,8 @@ desktop OpenGL 4.5 after removing the `set` layout qualifiers.
   `constexpr`, `static`, `inline` and `volatile`.
 - Entry points use `vertex`, `fragment` and `kernel` prefixes.
 - Type spelling follows MSL: `float3`, `half4`, `float3x3`, `texture2d<float>`,
-  `vec<T, N>`, `mat<T, C, R>`, `array<T, N>` and `atomic_uint`.
+  `depth2d_array<float>`, `vec<T, N>`, `mat<T, C, R>`, `array<T, N>`,
+  `atomic_uint` and `atomic_int`.
 - Attributes include buffer, texture, sampler, attribute, user, stage_in,
   position, color, depth, point_size, flat and the thread builtins.
 
@@ -84,6 +92,14 @@ desktop OpenGL 4.5 after removing the `set` layout qualifiers.
 - `constant` address space buffers are read only.
 - Included files can use `#pragma once` as an include guard.
 - Enums can declare an integer underlying type, for example `enum Flags : uint`.
+  `enum class Mode : uint` is also accepted, with both `Mode::Member` and bare
+  member lookup.
+- Struct, vector and matrix temporary construction works with braces, for
+  example `return FragOut{ color };` and `float4{ x, y, z, 1.0 }`.
+- `atomic_int` and `atomic_uint` support fetch, load, store, exchange and
+  compare-exchange operations in the GLSL target.
+- Depth textures, array textures and cube depth textures support
+  `sample_compare` lowering to shadow samplers.
 - `sizeof(Type)` works in constant expressions. `static_assert(cond, "message")`
   is checked at compile time at file scope and inside functions.
 - Reference parameters bind lvalues. Overloaded calls report ambiguity.
@@ -95,8 +111,9 @@ desktop OpenGL 4.5 after removing the `set` layout qualifiers.
 ## Compiler library API
 
 `src/compiler.zig` exposes `compileWithOptions(alloc, filename, source, loader, reporter, options)`.
-Options select the target (`glsl` by default or `msl`), the entry point name and
-the compute local size. `compile(alloc, filename, source, loader, reporter)` is
+Options select the target (`glsl` by default or `msl`), the entry point name,
+the compute local size and check-only mode. In check-only mode a shader with
+several entry points is checked without selecting one. `compile(alloc, filename, source, loader, reporter)` is
 kept for MSL output and calls `compileWithOptions` with target `msl`.
 The functions return a newly allocated source buffer or an error. Diagnostics go
 through `src/diag.zig` `Reporter` and carry file, line and column numbers from

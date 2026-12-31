@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 pub const Options = struct {
     entry: ?[]const u8 = null,
     local_size: ?[3]u32 = null,
+    check_only: bool = false,
 };
 
 const TexDim = enum { d1, d2, d3, cube, d2Array, cubeArray };
@@ -58,6 +59,20 @@ const Sym = struct {
     gtype: ?[]const u8 = null,
     rank: u32 = 0,
     tex: ?TexInfo = null,
+    buf_name: ?[]const u8 = null,
+    buf_base: ?[]const u8 = null,
+};
+
+const PtrCtxEntry = struct { buf: []const u8, base: ?[]const u8 };
+const PtrArg = struct { buf: []const u8, base_text: []const u8 };
+const PtrHelperSpec = struct {
+    func: *const ast.FunctionDecl,
+    name: []const u8,
+    buffers: []const []const u8,
+};
+const PtrCallSpec = struct {
+    spec_index: usize,
+    bases: []const []const u8,
 };
 
 const ExprInfo = struct {
@@ -90,6 +105,9 @@ const Gen = struct {
     globalSamplerBindings: std.StringHashMap(u32),
     hoistedShared: std.ArrayList(*const ast.VarDecl),
     scopes: std.ArrayList(std.StringHashMap(Sym)),
+    ptr_specs: std.ArrayList(PtrHelperSpec) = .empty,
+    ptr_calls: std.AutoHashMap(*const ast.Expr, PtrCallSpec),
+    ptr_spec_keys: std.StringHashMap(usize),
     currentStage: types.Stage = .none,
     inEntry: bool = false,
 
@@ -516,7 +534,13 @@ const Gen = struct {
     }
 
     fn samplerCombinedType(info: TexInfo, compare: bool) []const u8 {
-        if (compare) return "sampler2DShadow";
+        if (compare) return switch (info.dim) {
+            .d2 => "sampler2DShadow",
+            .cube => "samplerCubeShadow",
+            .d2Array => "sampler2DArrayShadow",
+            .cubeArray => "samplerCubeArrayShadow",
+            .d1, .d3 => "sampler2DShadow",
+        };
         return switch (info.dim) {
             .d1 => "sampler1D",
             .d2 => "sampler2D",
@@ -608,6 +632,9 @@ const Gen = struct {
             .globalSamplerBindings = std.StringHashMap(u32).init(alloc),
             .hoistedShared = .empty,
             .scopes = .empty,
+            .ptr_specs = .empty,
+            .ptr_calls = std.AutoHashMap(*const ast.Expr, PtrCallSpec).init(alloc),
+            .ptr_spec_keys = std.StringHashMap(usize).init(alloc),
         };
         try g.scopes.append(alloc, std.StringHashMap(Sym).init(alloc));
         for (unit.decls) |*d| {
@@ -771,6 +798,69 @@ const Gen = struct {
         }
     }
 
+    fn exprUsesAtomicCas(e: *const ast.Expr) bool {
+        switch (e.*) {
+            .unary => |u| return exprUsesAtomicCas(u.operand),
+            .binary => |b| return exprUsesAtomicCas(b.lhs) or exprUsesAtomicCas(b.rhs),
+            .assign => |a| return exprUsesAtomicCas(a.lhs) or exprUsesAtomicCas(a.rhs),
+            .ternary => |t| return exprUsesAtomicCas(t.cond) or exprUsesAtomicCas(t.then) or exprUsesAtomicCas(t.else_),
+            .call => |c| {
+                if (calleeBuiltinName(e)) |n| {
+                    if (std.mem.indexOf(u8, n, "compare_exchange") != null) return true;
+                }
+                if (exprUsesAtomicCas(c.callee)) return true;
+                for (c.args) |a| if (exprUsesAtomicCas(a)) return true;
+                return false;
+            },
+            .index => |ix| return exprUsesAtomicCas(ix.base) or exprUsesAtomicCas(ix.idx),
+            .member => |m| return exprUsesAtomicCas(m.base),
+            .cast => |c| return exprUsesAtomicCas(c.operand),
+            .initList => |il| {
+                for (il.elems) |el| if (exprUsesAtomicCas(el)) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn stmtUsesAtomicCas(s: *const ast.Stmt) bool {
+        switch (s.*) {
+            .block => |b| {
+                for (b.stmts) |st| if (stmtUsesAtomicCas(st)) return true;
+                return false;
+            },
+            .varDecl => |decls| {
+                for (decls) |v| if (v.init) |ini| if (exprUsesAtomicCas(ini)) return true;
+                return false;
+            },
+            .expr => |ex| return exprUsesAtomicCas(ex.e),
+            .ifStmt => |i| {
+                if (exprUsesAtomicCas(i.cond) or stmtUsesAtomicCas(i.then)) return true;
+                if (i.else_) |el| return stmtUsesAtomicCas(el);
+                return false;
+            },
+            .forStmt => |f| {
+                if (f.init) |ini| if (stmtUsesAtomicCas(ini)) return true;
+                if (f.cond) |c| if (exprUsesAtomicCas(c)) return true;
+                if (f.step) |st| if (exprUsesAtomicCas(st)) return true;
+                return stmtUsesAtomicCas(f.body);
+            },
+            .whileStmt => |wh| return exprUsesAtomicCas(wh.cond) or stmtUsesAtomicCas(wh.body),
+            .doWhileStmt => |dw| return stmtUsesAtomicCas(dw.body) or exprUsesAtomicCas(dw.cond),
+            .switchStmt => |sw| return exprUsesAtomicCas(sw.cond) or stmtUsesAtomicCas(sw.body),
+            .returnStmt => |r| if (r.value) |v| return exprUsesAtomicCas(v) else return false,
+            else => return false,
+        }
+    }
+
+    fn unitUsesAtomicCas(self: *Gen) bool {
+        for (self.unit.decls) |*d| {
+            if (d.* != .func) continue;
+            if (d.func.body) |b| if (stmtUsesAtomicCas(b)) return true;
+        }
+        return false;
+    }
+
     fn unitUsesSimd(self: *Gen) bool {
         for (self.unit.decls) |*d| {
             if (d.* != .func) continue;
@@ -814,6 +904,266 @@ const Gen = struct {
         return .{ 64, 1, 1 };
     }
 
+    fn hasPointerParams(self: *Gen, f: *const ast.FunctionDecl) bool {
+        _ = self;
+        for (f.params) |p| if (p.ty.ptrDepth > 0) return true;
+        return false;
+    }
+
+    fn specBaseVar(self: *Gen, pname: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.alloc, "_alloyBase_{s}", .{self.sanitize(pname)});
+    }
+
+    fn ptrOffsetText(self: *Gen, e: *const ast.Expr) anyerror![]const u8 {
+        const txt = try self.exprText(e);
+        return std.fmt.allocPrint(self.alloc, "int({s})", .{txt});
+    }
+
+    fn collectPtrArg(self: *Gen, e: *const ast.Expr, ctx: *std.StringHashMap(PtrCtxEntry), parts: *std.ArrayList([]const u8)) anyerror!?PtrCtxEntry {
+        switch (e.*) {
+            .ident => |id| return ctx.get(id.name),
+            .binary => |b| {
+                if (b.op == .add) {
+                    if (try self.collectPtrArg(b.lhs, ctx, parts)) |root| {
+                        try parts.append(self.alloc, try self.ptrOffsetText(b.rhs));
+                        return root;
+                    }
+                    if (try self.collectPtrArg(b.rhs, ctx, parts)) |root| {
+                        try parts.append(self.alloc, try self.ptrOffsetText(b.lhs));
+                        return root;
+                    }
+                    return null;
+                }
+                if (b.op == .sub) {
+                    if (try self.collectPtrArg(b.lhs, ctx, parts)) |root| {
+                        const t = try self.ptrOffsetText(b.rhs);
+                        try parts.append(self.alloc, try std.fmt.allocPrint(self.alloc, "(-{s})", .{t}));
+                        return root;
+                    }
+                    return null;
+                }
+                return null;
+            },
+            .unary => |u| {
+                if (u.op == .addrOf) {
+                    switch (u.operand.*) {
+                        .index => |ix| {
+                            const root = (try self.collectPtrArg(ix.base, ctx, parts)) orelse return null;
+                            try parts.append(self.alloc, try self.ptrOffsetText(ix.idx));
+                            return root;
+                        },
+                        else => return null,
+                    }
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    fn resolvePtrArg(self: *Gen, e: *const ast.Expr, ctx: *std.StringHashMap(PtrCtxEntry)) anyerror!?PtrArg {
+        var parts: std.ArrayList([]const u8) = .empty;
+        const root = (try self.collectPtrArg(e, ctx, &parts)) orelse return null;
+        var cur: []const u8 = root.base orelse "";
+        var has = cur.len > 0;
+        for (parts.items) |pt| {
+            if (has) {
+                cur = try std.fmt.allocPrint(self.alloc, "({s} + {s})", .{ cur, pt });
+            } else {
+                cur = pt;
+                has = true;
+            }
+        }
+        if (!has) cur = "0";
+        return .{ .buf = root.buf, .base_text = cur };
+    }
+
+    fn maybeSpecializeCall(self: *Gen, call_expr: *const ast.Expr, callee: *const ast.Expr, args: []*ast.Expr, ctx: *std.StringHashMap(PtrCtxEntry)) anyerror!void {
+        if (callee.* != .ident) return;
+        const name = stripNamespace(callee.ident.name);
+        const decls = self.funcsByName.get(name) orelse return;
+        var target: ?*const ast.FunctionDecl = null;
+        var has_nonptr = false;
+        for (decls.items) |d| {
+            if (d.params.len != args.len) continue;
+            if (!self.hasPointerParams(d)) {
+                has_nonptr = true;
+                continue;
+            }
+            if (target == null) target = d;
+        }
+        const f = target orelse return;
+        const base_slice = try self.alloc.alloc([]const u8, f.params.len);
+        for (base_slice) |*b| b.* = "";
+        var buffers: std.ArrayList([]const u8) = .empty;
+        for (f.params, 0..) |p, idx| {
+            if (p.ty.ptrDepth == 0) continue;
+            const parg = (try self.resolvePtrArg(args[idx], ctx)) orelse {
+                if (has_nonptr) return;
+                return self.err(args[idx].getLoc(), "pointer argument to helper '{s}' must come from a buffer parameter, buffer plus offset, or address of a buffer element in GLSL output", .{f.name});
+            };
+            try buffers.append(self.alloc, parg.buf);
+            base_slice[idx] = parg.base_text;
+        }
+        var kb: std.ArrayList(u8) = .empty;
+        const prefix = try std.fmt.allocPrint(self.alloc, "{d}:{d}:{s}", .{ f.loc.line, f.loc.col, f.name });
+        try kb.appendSlice(self.alloc, prefix);
+        for (buffers.items) |b| {
+            try kb.append(self.alloc, '|');
+            try kb.appendSlice(self.alloc, b);
+        }
+        const key = kb.items;
+        var spec_idx: usize = undefined;
+        if (self.ptr_spec_keys.get(key)) |i| {
+            spec_idx = i;
+        } else {
+            spec_idx = self.ptr_specs.items.len;
+            const bufs_copy = try self.alloc.dupe([]const u8, buffers.items);
+            const sname = try std.fmt.allocPrint(self.alloc, "_alloySpec{d}_{s}", .{ spec_idx, self.sanitize(f.name) });
+            try self.ptr_specs.append(self.alloc, .{ .func = f, .name = sname, .buffers = bufs_copy });
+            try self.ptr_spec_keys.put(key, spec_idx);
+            var sctx = std.StringHashMap(PtrCtxEntry).init(self.alloc);
+            var bi: usize = 0;
+            for (f.params) |p| {
+                if (p.ty.ptrDepth == 0) continue;
+                const pn = p.name orelse return self.err(p.loc, "pointer parameter needs a name in GLSL output", .{});
+                try sctx.put(pn, .{ .buf = bufs_copy[bi], .base = try self.specBaseVar(pn) });
+                bi += 1;
+            }
+            if (f.body) |b| try self.scanStmtCalls(b, &sctx);
+        }
+        try self.ptr_calls.put(call_expr, .{ .spec_index = spec_idx, .bases = base_slice });
+    }
+
+    fn scanExprCalls(self: *Gen, e: *const ast.Expr, ctx: *std.StringHashMap(PtrCtxEntry)) anyerror!void {
+        switch (e.*) {
+            .unary => |u| try self.scanExprCalls(u.operand, ctx),
+            .binary => |b| {
+                try self.scanExprCalls(b.lhs, ctx);
+                try self.scanExprCalls(b.rhs, ctx);
+            },
+            .assign => |a| {
+                try self.scanExprCalls(a.lhs, ctx);
+                try self.scanExprCalls(a.rhs, ctx);
+            },
+            .ternary => |t| {
+                try self.scanExprCalls(t.cond, ctx);
+                try self.scanExprCalls(t.then, ctx);
+                try self.scanExprCalls(t.else_, ctx);
+            },
+            .call => |c| {
+                try self.maybeSpecializeCall(e, c.callee, c.args, ctx);
+                try self.scanExprCalls(c.callee, ctx);
+                for (c.args) |a| try self.scanExprCalls(a, ctx);
+            },
+            .index => |ix| {
+                try self.scanExprCalls(ix.base, ctx);
+                try self.scanExprCalls(ix.idx, ctx);
+            },
+            .member => |m| try self.scanExprCalls(m.base, ctx),
+            .cast => |c| try self.scanExprCalls(c.operand, ctx),
+            .initList => |il| {
+                for (il.elems) |el| try self.scanExprCalls(el, ctx);
+            },
+            else => {},
+        }
+    }
+
+    fn scanStmtCalls(self: *Gen, s: *const ast.Stmt, ctx: *std.StringHashMap(PtrCtxEntry)) anyerror!void {
+        switch (s.*) {
+            .block => |b| for (b.stmts) |st| try self.scanStmtCalls(st, ctx),
+            .varDecl => |decls| for (decls) |v| if (v.init) |ini| try self.scanExprCalls(ini, ctx),
+            .expr => |ex| try self.scanExprCalls(ex.e, ctx),
+            .ifStmt => |i| {
+                try self.scanExprCalls(i.cond, ctx);
+                try self.scanStmtCalls(i.then, ctx);
+                if (i.else_) |el| try self.scanStmtCalls(el, ctx);
+            },
+            .forStmt => |f| {
+                if (f.init) |ini| try self.scanStmtCalls(ini, ctx);
+                if (f.cond) |c| try self.scanExprCalls(c, ctx);
+                if (f.step) |st| try self.scanExprCalls(st, ctx);
+                try self.scanStmtCalls(f.body, ctx);
+            },
+            .whileStmt => |wh| {
+                try self.scanExprCalls(wh.cond, ctx);
+                try self.scanStmtCalls(wh.body, ctx);
+            },
+            .doWhileStmt => |dw| {
+                try self.scanStmtCalls(dw.body, ctx);
+                try self.scanExprCalls(dw.cond, ctx);
+            },
+            .switchStmt => |sw| {
+                try self.scanExprCalls(sw.cond, ctx);
+                try self.scanStmtCalls(sw.body, ctx);
+            },
+            .caseStmt => |cs| if (cs.value) |v| try self.scanExprCalls(v, ctx),
+            .returnStmt => |r| if (r.value) |v| try self.scanExprCalls(v, ctx),
+            else => {},
+        }
+    }
+
+    fn collectHelperSpecs(self: *Gen, entry: *const ast.FunctionDecl) anyerror!void {
+        var ctx = std.StringHashMap(PtrCtxEntry).init(self.alloc);
+        for (entry.params) |p| {
+            if (findAttr(p.attrs, .buffer) == null) continue;
+            if (p.ty.ptrDepth == 0) continue;
+            const pn = p.name orelse continue;
+            try ctx.put(pn, .{ .buf = try std.fmt.allocPrint(self.alloc, "{s}", .{self.sanitize(pn)}), .base = null });
+        }
+        if (entry.body) |b| try self.scanStmtCalls(b, &ctx);
+    }
+
+    fn writeSpecSignature(self: *Gen, w: *Writer, spec: PtrHelperSpec, suffix: []const u8) anyerror!void {
+        const f = spec.func;
+        const rt = try self.resolveRType(&f.retTy);
+        if (rt.ptr != 0 or rt.isRef) return self.err(f.loc, "function '{s}' cannot return a pointer or reference in GLSL output", .{f.name});
+        if (rt.rank != 0) return self.err(f.loc, "function '{s}' cannot return an array in GLSL output", .{f.name});
+        try self.writeRTypeBase(w, rt);
+        try w.writeByte(' ');
+        try w.writeAll(spec.name);
+        try w.writeAll(suffix);
+        try w.writeByte('(');
+        var first = true;
+        for (f.params) |p| {
+            if (!first) try w.writeAll(", ");
+            if (p.ty.ptrDepth > 0) {
+                const pn = p.name orelse return self.err(p.loc, "pointer parameter needs a name in GLSL output", .{});
+                try w.print("int {s}", .{try self.specBaseVar(pn)});
+            } else {
+                try self.writeHelperParam(w, p);
+            }
+            first = false;
+        }
+        try w.writeByte(')');
+    }
+
+    fn writeSpecFunction(self: *Gen, w: *Writer, spec: PtrHelperSpec) anyerror!void {
+        const f = spec.func;
+        const body = f.body orelse return;
+        try self.pushScope();
+        defer self.popScope();
+        var bi: usize = 0;
+        for (f.params) |p| {
+            const pname = p.name orelse continue;
+            const rt = try self.resolveRType(&p.ty);
+            if (p.ty.ptrDepth > 0) {
+                try self.declare(pname, .{ .kind = .buffer_array, .gtype = rt.gtype, .buf_name = spec.buffers[bi], .buf_base = try self.specBaseVar(pname) });
+                bi += 1;
+            } else if (rt.tex) |ti| {
+                try self.declare(pname, .{ .kind = .texture, .gtype = texColorGType(ti), .tex = ti });
+            } else if (rt.isSampler) {
+                try self.declare(pname, .{ .kind = .sampler, .gtype = "sampler" });
+            } else {
+                try self.declare(pname, .{ .kind = .value, .gtype = rt.gtype, .rank = rt.rank + @as(u32, @intCast(p.arrayDims.len)) });
+            }
+        }
+        try self.writeSpecSignature(w, spec, "");
+        try w.writeByte(' ');
+        try self.writeStmt(w, body, 0);
+        try w.writeByte('\n');
+    }
+
     fn selectEntry(self: *Gen) anyerror!*const ast.FunctionDecl {
         if (self.opts.entry) |want| {
             for (self.unit.decls) |*d| {
@@ -824,7 +1174,10 @@ const Gen = struct {
         var found: ?*const ast.FunctionDecl = null;
         for (self.unit.decls) |*d| {
             if (d.* != .func or d.func.stage == .none) continue;
-            if (found != null) return self.err(d.func.loc, "shader has more than one entry point; select one with --entry", .{});
+            if (found != null) {
+                if (self.opts.check_only) break;
+                return self.err(d.func.loc, "shader has more than one entry point; select one with --entry", .{});
+            }
             found = &d.func;
         }
         return found orelse self.err(.{ .line = 1, .col = 1 }, "shader has no vertex, fragment or kernel entry point", .{});
@@ -848,8 +1201,10 @@ const Gen = struct {
             nextBinding += 1;
         }
         self.currentStage = entry.stage;
+        try self.collectHelperSpecs(entry);
         const hasTexture = self.unitHasTexture(entry);
         const usesSimd = self.unitUsesSimd();
+        const usesCas = self.unitUsesAtomicCas();
 
         var aw: std.Io.Writer.Allocating = .init(self.alloc);
         defer aw.deinit();
@@ -862,6 +1217,10 @@ const Gen = struct {
             try w.writeAll("#extension GL_KHR_shader_subgroup_arithmetic : require\n");
             try w.writeAll("#extension GL_KHR_shader_subgroup_ballot : require\n");
             try w.writeAll("#extension GL_KHR_shader_subgroup_shuffle : require\n");
+        }
+        if (usesCas) {
+            try w.writeAll("bool alloyAtomicCAS(uint old, inout uint expected) {\n    bool ok = old == expected;\n    if (!ok) expected = old;\n    return ok;\n}\n");
+            try w.writeAll("bool alloyAtomicCAS(int old, inout int expected) {\n    bool ok = old == expected;\n    if (!ok) expected = old;\n    return ok;\n}\n");
         }
         try w.writeByte('\n');
 
@@ -886,17 +1245,25 @@ const Gen = struct {
         try w.writeByte('\n');
 
         for (self.unit.decls) |*d| {
-            if (d.* == .func and d.func.stage == .none) {
+            if (d.* == .func and d.func.stage == .none and !self.hasPointerParams(&d.func)) {
                 try self.writeFunctionSignature(w, &d.func, false);
                 try w.writeAll(";\n");
             }
         }
+        for (self.ptr_specs.items) |spec| {
+            try self.writeSpecSignature(w, spec, "");
+            try w.writeAll(";\n");
+        }
         try w.writeByte('\n');
         for (self.unit.decls) |*d| {
-            if (d.* == .func and d.func.stage == .none and d.func.body != null) {
+            if (d.* == .func and d.func.stage == .none and d.func.body != null and !self.hasPointerParams(&d.func)) {
                 try self.writeHelperFunction(w, &d.func);
                 try w.writeByte('\n');
             }
+        }
+        for (self.ptr_specs.items) |spec| {
+            try self.writeSpecFunction(w, spec);
+            try w.writeByte('\n');
         }
         try self.writeEntryFunction(w, entry);
         try w.writeByte('\n');
@@ -1477,10 +1844,11 @@ const Gen = struct {
             .block => |b| {
                 if (depth > 0) try writeIndent(w, depth);
                 try w.writeAll("{\n");
+                try self.pushScope();
                 for (b.stmts) |st| try self.writeStmt(w, st, depth + 1);
+                self.popScope();
                 try writeIndent(w, depth);
-                try w.writeByte('}');
-                if (depth == 0) try w.writeByte('\n');
+                try w.writeAll("}\n");
             },
             .varDecl => |decls| {
                 var anyVisible = false;
@@ -1528,6 +1896,7 @@ const Gen = struct {
             .forStmt => |f| {
                 try writeIndent(w, depth);
                 try w.writeAll("for (");
+                try self.pushScope();
                 if (f.init) |ini| {
                     switch (ini.*) {
                         .varDecl => |decls| try self.writeVarDecls(w, decls),
@@ -1541,6 +1910,7 @@ const Gen = struct {
                 if (f.step) |st| try self.writeExpr(w, st, 1);
                 try w.writeAll(") ");
                 try self.writeInlineStmt(w, f.body, depth);
+                self.popScope();
                 try w.writeByte('\n');
             },
             .switchStmt => |sw| {
@@ -1644,6 +2014,7 @@ const Gen = struct {
             },
             .forStmt => |f| {
                 try w.writeAll("for (");
+                try self.pushScope();
                 if (f.init) |ini| {
                     switch (ini.*) {
                         .varDecl => |decls| try self.writeVarDecls(w, decls),
@@ -1657,6 +2028,7 @@ const Gen = struct {
                 if (f.step) |st| try self.writeExpr(w, st, 1);
                 try w.writeAll(") ");
                 try self.writeInlineStmt(w, f.body, depth);
+                self.popScope();
             },
             .returnStmt => |r| {
                 try w.writeAll("return");
@@ -2203,41 +2575,90 @@ const Gen = struct {
     }
 
     fn writePointerLValue(self: *Gen, w: *Writer, e: *const ast.Expr) anyerror!void {
+        if (e.* == .unary and e.unary.op == .addrOf) return self.writeExpr(w, e.unary.operand, 15);
+        try self.writePointerAccess(w, e, null);
+    }
+
+    const PtrRoot = struct { buf: []const u8, base: ?[]const u8 };
+
+    fn appendPtrPart(self: *Gen, parts: *std.ArrayList([]const u8), e: *const ast.Expr, negate: bool) anyerror!void {
+        const t = try self.exprText(e);
+        if (negate) {
+            try parts.append(self.alloc, try std.fmt.allocPrint(self.alloc, "(-int({s}))", .{t}));
+        } else {
+            try parts.append(self.alloc, try std.fmt.allocPrint(self.alloc, "int({s})", .{t}));
+        }
+    }
+
+    fn ptrRootOf(self: *Gen, e: *const ast.Expr, parts: *std.ArrayList([]const u8)) anyerror!?PtrRoot {
         switch (e.*) {
             .ident => |id| {
                 if (self.lookup(id.name)) |s| {
                     if (s.kind == .buffer_array) {
-                        try w.writeAll(self.sanitize(id.name));
-                        try w.writeAll("[0]");
-                        return;
+                        return .{ .buf = s.buf_name orelse self.sanitize(id.name), .base = s.buf_base };
                     }
                 }
-                return self.err(id.loc, "cannot dereference '{s}' in GLSL output; pointer locals are not supported", .{id.name});
+                return null;
             },
-            .unary => |u| if (u.op == .addrOf) return self.writeExpr(w, u.operand, 15) else return self.err(u.loc, "cannot dereference pointer expression in GLSL output", .{}),
             .binary => |b| {
                 if (b.op == .add) {
-                    const li = try self.exprInfo(b.lhs);
-                    if (li.ptrBuf) {
-                        try self.writePointerLValue(w, b.lhs);
-                        try w.writeByte('[');
-                        try self.writeExpr(w, b.rhs, 1);
-                        try w.writeByte(']');
-                        return;
+                    if (try self.ptrRootOf(b.lhs, parts)) |root| {
+                        try self.appendPtrPart(parts, b.rhs, false);
+                        return root;
                     }
-                    const ri = try self.exprInfo(b.rhs);
-                    if (ri.ptrBuf) {
-                        try self.writePointerLValue(w, b.rhs);
-                        try w.writeByte('[');
-                        try self.writeExpr(w, b.lhs, 1);
-                        try w.writeByte(']');
-                        return;
+                    if (try self.ptrRootOf(b.rhs, parts)) |root| {
+                        try self.appendPtrPart(parts, b.lhs, false);
+                        return root;
+                    }
+                    return null;
+                }
+                if (b.op == .sub) {
+                    if (try self.ptrRootOf(b.lhs, parts)) |root| {
+                        try self.appendPtrPart(parts, b.rhs, true);
+                        return root;
+                    }
+                    return null;
+                }
+                return null;
+            },
+            .unary => |u| {
+                if (u.op == .addrOf) {
+                    switch (u.operand.*) {
+                        .index => |ix| {
+                            const root = (try self.ptrRootOf(ix.base, parts)) orelse return null;
+                            try self.appendPtrPart(parts, ix.idx, false);
+                            return root;
+                        },
+                        else => return null,
                     }
                 }
-                return self.err(b.loc, "pointer arithmetic is not supported in GLSL output", .{});
+                return null;
             },
-            else => return self.err(e.getLoc(), "pointer expression is not supported in GLSL output", .{}),
+            else => return null,
         }
+    }
+
+    fn writePointerAccess(self: *Gen, w: *Writer, ptr_expr: *const ast.Expr, idx: ?*const ast.Expr) anyerror!void {
+        var parts: std.ArrayList([]const u8) = .empty;
+        const root = (try self.ptrRootOf(ptr_expr, &parts)) orelse return self.err(ptr_expr.getLoc(), "pointer expression is not supported in GLSL output; use a buffer parameter, buffer plus offset, or address of a buffer element", .{});
+        if (idx) |ie| try self.appendPtrPart(&parts, ie, false);
+        try w.writeAll(root.buf);
+        try w.writeByte('[');
+        if (root.base) |b| {
+            try w.writeAll(b);
+            for (parts.items) |pt| {
+                try w.writeAll(" + ");
+                try w.writeAll(pt);
+            }
+        } else if (parts.items.len == 0) {
+            try w.writeByte('0');
+        } else {
+            for (parts.items, 0..) |pt, i| {
+                if (i > 0) try w.writeAll(" + ");
+                try w.writeAll(pt);
+            }
+        }
+        try w.writeByte(']');
     }
 
     fn writeIndexBase(self: *Gen, w: *Writer, base: *const ast.Expr) anyerror!void {
@@ -2285,47 +2706,9 @@ const Gen = struct {
     }
 
     fn writeArrow(self: *Gen, w: *Writer, base: *const ast.Expr, field: []const u8) anyerror!void {
-        const fname = self.sanitize(field);
-        switch (base.*) {
-            .ident => |id| {
-                if (self.lookup(id.name)) |s| {
-                    if (s.kind == .buffer_array) {
-                        try w.writeAll(self.sanitize(id.name));
-                        try w.writeAll("[0].");
-                        try w.writeAll(fname);
-                        return;
-                    }
-                }
-            },
-            .binary => |b| {
-                if (b.op == .add) {
-                    const li = try self.exprInfo(b.lhs);
-                    if (li.ptrBuf) {
-                        try self.writeIndexBase(w, base);
-                        try w.writeByte('.');
-                        try w.writeAll(fname);
-                        return;
-                    }
-                    const ri = try self.exprInfo(b.rhs);
-                    if (ri.ptrBuf) {
-                        try self.writeIndexBase(w, base);
-                        try w.writeByte('.');
-                        try w.writeAll(fname);
-                        return;
-                    }
-                }
-            },
-            .unary => |u| {
-                if (u.op == .addrOf) {
-                    try self.writeExpr(w, u.operand, 15);
-                    try w.writeByte('.');
-                    try w.writeAll(fname);
-                    return;
-                }
-            },
-            else => {},
-        }
-        return self.err(base.getLoc(), "pointer member access is not supported here in GLSL output", .{});
+        try self.writePointerAccess(w, base, null);
+        try w.writeByte('.');
+        try w.writeAll(self.sanitize(field));
     }
 
     fn writeBoolVecBinary(self: *Gen, w: *Writer, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr, info: ExprInfo, minPrec: u8) anyerror!void {
@@ -2482,7 +2865,22 @@ const Gen = struct {
                     try self.writeTextureCall(w, m.base, m.name, c.args, c.loc);
                 } else if (c.callee.* == .ident) {
                     const raw = c.callee.ident.name;
-                    if (try self.ctorGType(raw)) |g| {
+                    if (self.ptr_calls.get(e)) |cs| {
+                        const spec = &self.ptr_specs.items[cs.spec_index];
+                        try w.writeAll(spec.name);
+                        try w.writeByte('(');
+                        var first = true;
+                        for (spec.func.params, 0..) |p, idx| {
+                            if (!first) try w.writeAll(", ");
+                            if (p.ty.ptrDepth > 0) {
+                                try w.writeAll(cs.bases[idx]);
+                            } else {
+                                try self.writeExpr(w, c.args[idx], 1);
+                            }
+                            first = false;
+                        }
+                        try w.writeByte(')');
+                    } else if (try self.ctorGType(raw)) |g| {
                         try self.writeGType(w, g);
                         try w.writeByte('(');
                         for (c.args, 0..) |a, idx| {
@@ -2509,10 +2907,15 @@ const Gen = struct {
                 }
             },
             .index => |ix| {
-                try self.writeIndexBase(w, ix.base);
-                try w.writeByte('[');
-                try self.writeExpr(w, ix.idx, 1);
-                try w.writeByte(']');
+                const bi = try self.exprInfo(ix.base);
+                if (bi.ptrBuf) {
+                    try self.writePointerAccess(w, ix.base, ix.idx);
+                } else {
+                    try self.writeIndexBase(w, ix.base);
+                    try w.writeByte('[');
+                    try self.writeExpr(w, ix.idx, 1);
+                    try w.writeByte(']');
+                }
             },
             .member => |m| {
                 if (m.is_arrow) {
@@ -2633,6 +3036,26 @@ const Gen = struct {
             try w.writeAll("atan(");
             try self.writeArgs(w, args, 0);
             try w.writeByte(')');
+            return;
+        }
+        if (std.mem.eql(u8, name, "powr")) {
+            try w.writeAll("pow(");
+            try self.writeArgs(w, args, 0);
+            try w.writeByte(')');
+            return;
+        }
+        if (std.mem.eql(u8, name, "fmin") or std.mem.eql(u8, name, "fmax")) {
+            try w.writeAll(if (std.mem.eql(u8, name, "fmin")) "min(" else "max(");
+            try self.writeArgs(w, args, 0);
+            try w.writeByte(')');
+            return;
+        }
+        if (std.mem.eql(u8, name, "copysign")) {
+            try w.writeAll("uintBitsToFloat((floatBitsToUint(");
+            try self.writeExpr(w, args[0], 1);
+            try w.writeAll(") & 0x7fffffffu) | (floatBitsToUint(");
+            try self.writeExpr(w, args[1], 1);
+            try w.writeAll(") & 0x80000000u))");
             return;
         }
         if (std.mem.eql(u8, name, "exp10")) {
@@ -2773,12 +3196,21 @@ const Gen = struct {
         }
         if (std.mem.eql(u8, name, "isfinite")) {
             const ai = try self.exprInfo(args[0]);
-            if (ai.gtype) |g| if (vecPrefixOf(g) != null) return self.err(loc, "isfinite on vectors is not supported in GLSL output", .{});
-            try w.writeAll("(!isnan(");
-            try self.writeExpr(w, args[0], 1);
-            try w.writeAll(") && !isinf(");
-            try self.writeExpr(w, args[0], 1);
-            try w.writeAll("))");
+            var is_vec = false;
+            if (ai.gtype) |g| is_vec = vecPrefixOf(g) != null;
+            if (is_vec) {
+                try w.writeAll("equal(not(isnan(");
+                try self.writeExpr(w, args[0], 1);
+                try w.writeAll(")), not(isinf(");
+                try self.writeExpr(w, args[0], 1);
+                try w.writeAll(")))");
+            } else {
+                try w.writeAll("(!isnan(");
+                try self.writeExpr(w, args[0], 1);
+                try w.writeAll(") && !isinf(");
+                try self.writeExpr(w, args[0], 1);
+                try w.writeAll("))");
+            }
             return;
         }
         if (std.mem.eql(u8, name, "popcount")) {
@@ -2809,13 +3241,13 @@ const Gen = struct {
             try w.writeByte(')');
             return;
         }
-        const unsupported = [_][]const u8{ "erf", "erfc", "tgamma", "lgamma", "copysign", "nextafter", "addsat", "subsat" };
+        const unsupported = [_][]const u8{ "erf", "erfc", "tgamma", "lgamma", "nextafter", "addsat", "subsat" };
         for (unsupported) |u| {
             if (std.mem.eql(u8, name, u)) return self.err(loc, "builtin '{s}' has no GLSL 450 equivalent", .{name});
         }
         const direct = [_][]const u8{
             "abs", "sign", "floor", "ceil", "trunc", "round", "fract", "sqrt", "exp", "exp2", "log", "log2", "log10",
-            "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "pow", "mod", "min", "max", "clamp",
+            "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "pow", "mod", "min", "max", "clamp",
             "mix", "smoothstep", "step", "fma", "modf", "ldexp", "normalize", "length", "distance", "dot", "cross", "reflect",
             "refract", "faceforward", "transpose", "determinant", "inverse", "fwidth", "isnan", "isinf",
         };
@@ -2873,16 +3305,30 @@ const Gen = struct {
 
     fn writeAtomicLValue(self: *Gen, w: *Writer, e: *const ast.Expr) anyerror!void {
         switch (e.*) {
-            .unary => |u| if (u.op == .addrOf) return self.writeExpr(w, u.operand, 15),
+            .unary => |u| if (u.op == .addrOf) {
+                switch (u.operand.*) {
+                    .index => |ix| {
+                        try self.writePointerAccess(w, ix.base, ix.idx);
+                        return;
+                    },
+                    else => return self.writeExpr(w, u.operand, 15),
+                }
+            },
             .ident => |id| {
                 if (self.lookup(id.name)) |s| {
                     if (s.kind == .buffer_array) {
-                        try w.writeAll(self.sanitize(id.name));
-                        try w.writeAll("[0]");
+                        try self.writePointerAccess(w, e, null);
                         return;
                     }
                 }
                 return self.err(id.loc, "atomic target must be a buffer element in GLSL output", .{});
+            },
+            .binary => |b| {
+                if (b.op == .add or b.op == .sub) {
+                    try self.writePointerAccess(w, e, null);
+                    return;
+                }
+                return self.writeExpr(w, e, 15);
             },
             else => return self.writeExpr(w, e, 15),
         }
@@ -2900,7 +3346,23 @@ const Gen = struct {
 
     fn writeAtomicCall(self: *Gen, w: *Writer, name: []const u8, args: []*ast.Expr, loc: diag.Loc) anyerror!void {
         if (std.mem.indexOf(u8, name, "compare_exchange") != null) {
-            return self.err(loc, "'{s}' has no direct GLSL 450 lowering", .{name});
+            if (args.len < 3) return self.err(loc, "atomic compare exchange needs target, expected pointer and desired value", .{});
+            const expectedExpr = switch (args[1].*) {
+                .unary => |u| if (u.op == .addrOf) u.operand else return self.err(args[1].getLoc(), "atomic compare exchange expects the address of a local variable", .{}),
+                else => return self.err(args[1].getLoc(), "atomic compare exchange expects the address of a local variable", .{}),
+            };
+            const ti = try self.atomicTargetInfo(args[0]);
+            const gtype = ti.gtype orelse "uint";
+            try w.writeAll("alloyAtomicCAS(atomicCompSwap(");
+            try self.writeAtomicLValue(w, args[0]);
+            try w.writeAll(", ");
+            try self.writeExpr(w, expectedExpr, 1);
+            try w.writeAll(", ");
+            try self.writeTypedValue(w, gtype, args[2]);
+            try w.writeAll("), ");
+            try self.writeExpr(w, expectedExpr, 1);
+            try w.writeByte(')');
+            return;
         }
         if (args.len < 1) return self.err(loc, "atomic builtin needs a pointer argument", .{});
         const ti = try self.atomicTargetInfo(args[0]);
@@ -3041,7 +3503,7 @@ const Gen = struct {
                         if (args.len < 3) return self.err(loc, "texture method '{s}' needs an array slice argument", .{method});
                         try w.writeAll("texture(");
                         try self.writeCombinedSampler(w, base, args[0], info, false);
-                        try w.writeAll(", vec4(");
+                        if (info.dim == .d2Array) try w.writeAll(", vec3(") else try w.writeAll(", vec4(");
                         try self.writeExpr(w, args[1], 1);
                         try w.writeAll(", float(");
                         try self.writeExpr(w, args[2], 1);
@@ -3096,14 +3558,35 @@ const Gen = struct {
         }
         if (std.mem.eql(u8, method, "sample_compare")) {
             if (args.len < 3) return self.err(loc, "texture method 'sample_compare' needs a sampler, coordinates and a compare value", .{});
-            if (info.dim != .d2) return self.err(loc, "sample_compare on this texture dimension is not supported in GLSL output", .{});
-            try w.writeAll("vec4(texture(");
+            try w.writeAll("texture(");
             try self.writeCombinedSampler(w, base, args[0], info, true);
-            try w.writeAll(", vec3(");
-            try self.writeExpr(w, args[1], 1);
-            try w.writeAll(", ");
-            try self.writeExpr(w, args[2], 1);
-            try w.writeAll(")))");
+            switch (info.dim) {
+                .d2 => {
+                    try w.writeAll(", vec3(");
+                    try self.writeExpr(w, args[1], 1);
+                    try w.writeAll(", ");
+                    try self.writeExpr(w, args[2], 1);
+                    try w.writeAll("))");
+                },
+                .cube => {
+                    try w.writeAll(", vec4(");
+                    try self.writeExpr(w, args[1], 1);
+                    try w.writeAll(", ");
+                    try self.writeExpr(w, args[2], 1);
+                    try w.writeAll("))");
+                },
+                .d2Array => {
+                    if (args.len < 4) return self.err(loc, "texture method 'sample_compare' on an array texture needs a slice or level", .{});
+                    try w.writeAll(", vec4(");
+                    try self.writeExpr(w, args[1], 1);
+                    try w.writeAll(", float(");
+                    try self.writeExpr(w, args[2], 1);
+                    try w.writeAll("), ");
+                    try self.writeExpr(w, args[3], 1);
+                    try w.writeAll("))");
+                },
+                else => return self.err(loc, "sample_compare on this texture dimension is not supported in GLSL output", .{}),
+            }
             return;
         }
         if (std.mem.eql(u8, method, "gather") or std.mem.eql(u8, method, "gather_compare")) {
