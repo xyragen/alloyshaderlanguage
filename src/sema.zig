@@ -190,6 +190,23 @@ const Sema = struct {
         return self.rep.fail(loc, fmt, args);
     }
 
+    fn stripNamespace(name: []const u8) []const u8 {
+        const prefixes = [_][]const u8{ "metal::", "fast::", "precise::" };
+        for (prefixes) |p| {
+            if (std.mem.startsWith(u8, name, p)) return name[p.len..];
+        }
+        return name;
+    }
+
+    fn bitSize(self: *Sema, id: TypeId) u32 {
+        const t = self.arena.get(id).*;
+        return switch (t.kind) {
+            .bool_, .int_, .float_, .atomic => t.scalar.byteSize() * 8,
+            .vector => self.arena.get(t.elem).scalar.byteSize() * 8 * t.len,
+            else => 0,
+        };
+    }
+
     fn typeName(self: *Sema, id: TypeId) []const u8 {
         const t = self.arena.get(id).*;
         return switch (t.kind) {
@@ -745,8 +762,11 @@ const Sema = struct {
                 return self.fail(u.loc, "operator '~' requires an integer operand", .{});
             },
             .preInc, .preDec, .postInc, .postDec => {
-                if (!self.isNumericTy(ot) and !self.isBoolTy(ot)) return self.fail(u.loc, "operator '{s}' requires a numeric operand", .{u.op.text()});
-                if (k == .matrix or k == .atomic) return self.fail(u.loc, "operator '{s}' cannot be applied to '{s}'", .{ u.op.text(), self.typeName(ot) });
+                if (self.isNumericTy(ot) or self.isBoolTy(ot)) {
+                    if (k == .matrix or k == .atomic) return self.fail(u.loc, "operator '{s}' cannot be applied to '{s}'", .{ u.op.text(), self.typeName(ot) });
+                } else if (k != .pointer) {
+                    return self.fail(u.loc, "operator '{s}' requires a numeric or pointer operand", .{u.op.text()});
+                }
                 if (!self.isLValue(u.operand)) return self.fail(u.loc, "operand of '{s}' must be an lvalue", .{u.op.text()});
                 if (self.isConstLValue(u.operand)) return self.fail(u.loc, "cannot modify a const value", .{});
                 return ot;
@@ -994,6 +1014,12 @@ const Sema = struct {
         if (a.op == .assign) {
             try self.checkInitializer(a.rhs, lhs);
         } else {
+            if (self.tyKind(lhs) == .pointer) {
+                if (a.op != .add and a.op != .sub) return self.fail(a.loc, "operator '{s}' cannot be applied to a pointer", .{a.op.text()});
+                const pstep = try self.checkExpr(a.rhs);
+                if (!self.isIntTy(pstep)) return self.fail(a.loc, "pointer arithmetic requires an integer operand", .{});
+                return lhs;
+            }
             const rhs = try self.checkExpr(a.rhs);
             const bop: ast.BinaryOp = switch (a.op) {
                 .add => .add,
@@ -1038,6 +1064,22 @@ const Sema = struct {
         const from = try self.checkExpr(c.operand);
         const tk = self.tyKind(target);
         const fk = self.tyKind(from);
+        if (c.is_bitcast) {
+            const allowed = struct {
+                fn f(k: types.Kind) bool {
+                    return k == .bool_ or k == .int_ or k == .float_ or k == .vector;
+                }
+            }.f;
+            if (!allowed(fk) or !allowed(tk)) {
+                return self.fail(c.loc, "as_type cannot reinterpret between '{s}' and '{s}'", .{ self.typeName(from), self.typeName(target) });
+            }
+            const fb = self.bitSize(from);
+            const tb = self.bitSize(target);
+            if (fb != tb) {
+                return self.fail(c.loc, "as_type requires equal sizes: '{s}' is {d} bits and '{s}' is {d} bits", .{ self.typeName(from), fb, self.typeName(target), tb });
+            }
+            return target;
+        }
         if (tk == .void_) return target;
         if (tk == .struct_ or fk == .struct_ or tk == .array or fk == .array or tk == .texture or fk == .texture or tk == .sampler or fk == .sampler) {
             return self.fail(c.loc, "invalid cast from '{s}' to '{s}'", .{ self.typeName(from), self.typeName(target) });
@@ -1095,8 +1137,7 @@ const Sema = struct {
     }
 
     fn checkBuiltinCall(self: *Sema, rawName: []const u8, args: []*ast.Expr, loc: diag.Loc) anyerror!?TypeId {
-        var name = rawName;
-        if (std.mem.startsWith(u8, name, "metal::")) name = name["metal::".len..];
+        const name = stripNamespace(rawName);
 
         if (std.mem.eql(u8, name, "discard_fragment")) {
             try self.requireArgCount(args, loc, 0, 0, name);
@@ -1123,11 +1164,62 @@ const Sema = struct {
             return result;
         }
 
+        const simdUnary = [_][]const u8{
+            "simd_sum", "simd_product", "simd_min", "simd_max",
+            "simd_prefix_exclusive_sum", "simd_prefix_inclusive_sum",
+        };
+        for (simdUnary) |fn_name| {
+            if (std.mem.eql(u8, name, fn_name)) {
+                try self.requireArgCount(args, loc, 1, 1, name);
+                const t = try self.checkExpr(args[0]);
+                if (!self.isNumericTy(t) or self.tyKind(t) == .matrix) return self.fail(loc, "function '{s}' expects a numeric scalar or vector", .{name});
+                return t;
+            }
+        }
+        const simdFirstArg = [_][]const u8{
+            "simd_shuffle", "simd_shuffle_xor", "simd_shuffle_up", "simd_shuffle_down",
+            "simd_broadcast", "simd_shuffle_and_fill_up", "simd_shuffle_and_fill_down",
+        };
+        for (simdFirstArg) |fn_name| {
+            if (std.mem.eql(u8, name, fn_name)) {
+                try self.requireArgCount(args, loc, 2, 4, name);
+                const t = try self.checkExpr(args[0]);
+                if (!self.isNumericTy(t)) return self.fail(loc, "function '{s}' expects numeric arguments", .{name});
+                for (args[1..]) |a| {
+                    const at = try self.checkExpr(a);
+                    if (!self.isIntTy(at)) return self.fail(a.getLoc(), "argument to '{s}' must be an integer", .{name});
+                }
+                return t;
+            }
+        }
+        if (std.mem.eql(u8, name, "simd_any") or std.mem.eql(u8, name, "simd_all") or
+            std.mem.eql(u8, name, "simd_is_first") or std.mem.eql(u8, name, "simd_is_helper_thread"))
+        {
+            try self.requireArgCount(args, loc, if (std.mem.eql(u8, name, "simd_any") or std.mem.eql(u8, name, "simd_all")) 1 else 0, 1, name);
+            for (args) |a| _ = try self.checkExpr(a);
+            return self.boolTy();
+        }
+        if (std.mem.eql(u8, name, "simd_active_threads_mask")) {
+            try self.requireArgCount(args, loc, 0, 0, name);
+            return self.u32Ty();
+        }
+
+        const intOnlyUnary = [_][]const u8{ "clz", "ctz", "popcount", "reverse_bits" };
+        for (intOnlyUnary) |fn_name| {
+            if (std.mem.eql(u8, name, fn_name)) {
+                try self.requireArgCount(args, loc, 1, 1, name);
+                const t = try self.checkExpr(args[0]);
+                if (!self.isIntTy(t)) return self.fail(loc, "function '{s}' expects an integer argument", .{name});
+                return t;
+            }
+        }
         const sameShapeUnary = [_][]const u8{
-            "sin",     "cos",    "tan",       "asin",   "acos",     "atan",    "sinh",  "cosh",
-            "tanh",    "sqrt",   "rsqrt",     "exp",    "exp2",     "log",     "log2",  "log10",
-            "floor",   "ceil",   "round",     "trunc",  "fract",    "sign",    "abs",   "fabs",
-            "saturate", "radians", "degrees", "dfdx",   "dfdy",     "fwidth",  "normalize",
+            "sin",      "cos",      "tan",      "asin",   "acos",     "atan",    "sinh",  "cosh",
+            "tanh",     "sqrt",     "rsqrt",    "exp",    "exp2",     "exp10",   "log",   "log2",
+            "log10",    "log1p",    "floor",    "ceil",   "round",    "trunc",   "fract", "frac",
+            "sign",     "abs",      "fabs",     "saturate", "radians", "degrees", "dfdx", "dfdy",
+            "fwidth",   "normalize", "cbrt",    "erf",    "erfc",     "tgamma",  "lgamma", "rint",
+            "nearbyint", "lrint",   "lround",
         };
         for (sameShapeUnary) |fn_name| {
             if (std.mem.eql(u8, name, fn_name)) {
@@ -1207,7 +1299,24 @@ const Sema = struct {
             if (!self.isNumericTy(c)) return self.fail(loc, "third argument to 'refract' must be numeric", .{});
             return a;
         }
-        const sameShapeBinary = [_][]const u8{ "pow", "fmod", "atan2", "copysign", "min", "max", "step" };
+        if (std.mem.eql(u8, name, "rotate")) {
+            try self.requireArgCount(args, loc, 2, 2, name);
+            const a = try self.checkExpr(args[0]);
+            const b = try self.checkExpr(args[1]);
+            if (!self.isIntTy(a) or !self.isIntTy(b)) return self.fail(loc, "rotate expects integer arguments", .{});
+            return a;
+        }
+        if (std.mem.eql(u8, name, "ldexp")) {
+            try self.requireArgCount(args, loc, 2, 2, name);
+            const a = try self.checkExpr(args[0]);
+            const b = try self.checkExpr(args[1]);
+            if (!self.isFloatTy(a) or !self.isIntTy(b)) return self.fail(loc, "ldexp expects a float value and an integer exponent", .{});
+            return a;
+        }
+        const sameShapeBinary = [_][]const u8{
+            "pow", "fmod", "atan2", "copysign", "min", "max", "step", "hypot",
+            "remainder", "nextafter", "absdiff", "addsat", "subsat",
+        };
         for (sameShapeBinary) |fn_name| {
             if (std.mem.eql(u8, name, fn_name)) {
                 try self.requireArgCount(args, loc, 2, 2, name);
@@ -1219,6 +1328,9 @@ const Sema = struct {
                 }
                 if ((!self.isNumericTy(a) and !self.isBoolTy(a)) or (!self.isNumericTy(b) and !self.isBoolTy(b))) {
                     return self.fail(loc, "function '{s}' expects numeric arguments", .{name});
+                }
+                if (std.mem.eql(u8, name, "absdiff") or std.mem.eql(u8, name, "addsat") or std.mem.eql(u8, name, "subsat")) {
+                    if (!self.isIntTy(a) or !self.isIntTy(b)) return self.fail(loc, "function '{s}' expects integer arguments", .{name});
                 }
                 return try self.commonNumericType(a, b, loc);
             }
@@ -1453,8 +1565,7 @@ const Sema = struct {
             return self.fail(c.loc, "called object is not a function", .{});
         }
         const rawName = c.callee.ident.name;
-        var name = rawName;
-        if (std.mem.startsWith(u8, name, "metal::")) name = name["metal::".len..];
+        const name = stripNamespace(rawName);
 
         // constructor?
         if (std.mem.eql(u8, name, "sampler")) {
@@ -1785,7 +1896,15 @@ const Sema = struct {
             switch (d.*) {
                 .enum_ => |ed| {
                     if (self.enumTypes.contains(ed.name)) return self.fail(ed.loc, "redefinition of enum '{s}'", .{ed.name});
-                    try self.enumTypes.put(ed.name, self.i32Ty());
+                    var enumTy = self.i32Ty();
+                    if (ed.underlying) |*ut| {
+                        const resolved = try self.resolveTypeBase(ut);
+                        if (!self.isIntTy(resolved) or self.tyKind(resolved) != .int_) {
+                            return self.fail(ed.loc, "enum '{s}' underlying type must be an integer type", .{ed.name});
+                        }
+                        enumTy = resolved;
+                    }
+                    try self.enumTypes.put(ed.name, enumTy);
                     var next: i64 = 0;
                     for (ed.members) |m| {
                         if (self.constInts.contains(m.name)) return self.fail(m.loc, "redefinition of enumerator '{s}'", .{m.name});
@@ -1912,7 +2031,11 @@ const Sema = struct {
                     const pt = self.arena.get(pi.ty).*;
                     if (pt.kind == .pointer) vty = pt.elem;
                 }
-                try self.declareVar(pn, .{ .ty = vty, .isConst = p.quals.isConst, .loc = p.loc }, p.loc);
+                var isConst = p.quals.isConst;
+                // The constant address space is read only.
+                const declaredTy = self.arena.get(pi.ty).*;
+                if (declaredTy.kind == .pointer and declaredTy.space == .uniform) isConst = true;
+                try self.declareVar(pn, .{ .ty = vty, .isConst = isConst, .loc = p.loc }, p.loc);
             }
         }
         self.currentRet = f.ret;
