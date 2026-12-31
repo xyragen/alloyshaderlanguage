@@ -57,7 +57,7 @@ fn isBuiltinTypeNameAny(name: []const u8) bool {
     if (types.isBuiltinTypeName(name)) return true;
     return std.mem.eql(u8, name, "vec") or std.mem.eql(u8, name, "mat") or
         std.mem.eql(u8, name, "array") or std.mem.eql(u8, name, "atomic_uint") or
-        std.mem.eql(u8, name, "depth2d");
+        std.mem.eql(u8, name, "depth2d") or std.mem.eql(u8, name, "auto");
 }
 
 const Parser = struct {
@@ -66,6 +66,7 @@ const Parser = struct {
     pos: usize = 0,
     rep: *diag.Reporter,
     knownTypes: std.StringHashMap(void),
+    pending_gt: bool = false,
 
     fn init(alloc: std.mem.Allocator, toks: []Token, rep: *diag.Reporter) Parser {
         return .{
@@ -76,11 +77,22 @@ const Parser = struct {
         };
     }
 
+    fn pendingGtLoc(self: *const Parser) diag.Loc {
+        if (self.pos > 0 and self.pos - 1 < self.toks.len) return self.toks[self.pos - 1].loc;
+        return self.toks[0].loc;
+    }
+
     fn peek(self: *const Parser) Token {
-        return self.toks[self.pos];
+        return self.peekAt(0);
     }
 
     fn peekAt(self: *const Parser, n: usize) Token {
+        if (self.pending_gt) {
+            if (n == 0) return .{ .kind = .gt, .text = ">", .loc = self.pendingGtLoc() };
+            const idx = self.pos + n - 1;
+            if (idx >= self.toks.len) return self.toks[self.toks.len - 1];
+            return self.toks[idx];
+        }
         const idx = self.pos + n;
         if (idx >= self.toks.len) return self.toks[self.toks.len - 1];
         return self.toks[idx];
@@ -96,9 +108,22 @@ const Parser = struct {
     }
 
     fn bump(self: *Parser) Token {
+        if (self.pending_gt) {
+            self.pending_gt = false;
+            return .{ .kind = .gt, .text = ">", .loc = self.pendingGtLoc() };
+        }
         const t = self.toks[self.pos];
         if (t.kind != .eof) self.pos += 1;
         return t;
+    }
+
+    fn expectTemplateClose(self: *Parser) !void {
+        if (self.peek().kind == .shr) {
+            _ = self.bump();
+            self.pending_gt = true;
+            return;
+        }
+        _ = try self.expect(.gt, "'>'");
     }
 
     fn eat(self: *Parser, kind: Kind) bool {
@@ -316,7 +341,7 @@ const Parser = struct {
                 if (self.eat(.comma)) continue;
                 break;
             }
-            _ = try self.expect(.gt, "'>'");
+            try self.expectTemplateClose();
             ty.templateArgs = targs.items;
         }
         while (true) {
@@ -338,25 +363,29 @@ const Parser = struct {
     }
 
     fn parseTemplateExpr(self: *Parser) anyerror!*ast.Expr {
+        return self.parseTemplateBinary(1);
+    }
+
+    fn parseTemplateBinary(self: *Parser, minPrec: u8) anyerror!*ast.Expr {
         var lhs = try self.parseTemplateUnary();
         while (true) {
             const k = self.peek().kind;
             const info: ?struct { op: ast.BinaryOp, prec: u8 } = switch (k) {
+                .pipe => .{ .op = .bitOr, .prec = 1 },
+                .amp => .{ .op = .bitAnd, .prec = 2 },
+                .caret => .{ .op = .bitXor, .prec = 2 },
+                .shl => .{ .op = .shl, .prec = 3 },
                 .plus => .{ .op = .add, .prec = 4 },
                 .minus => .{ .op = .sub, .prec = 4 },
                 .star => .{ .op = .mul, .prec = 5 },
                 .slash => .{ .op = .div, .prec = 5 },
                 .percent => .{ .op = .mod, .prec = 5 },
-                .shl => .{ .op = .shl, .prec = 3 },
-                .shr => .{ .op = .shr, .prec = 3 },
-                .amp => .{ .op = .bitAnd, .prec = 2 },
-                .pipe => .{ .op = .bitOr, .prec = 1 },
-                .caret => .{ .op = .bitXor, .prec = 2 },
                 else => null,
             };
             const bi = info orelse break;
+            if (bi.prec < minPrec) break;
             _ = self.bump();
-            const rhs = try self.parseTemplateUnary();
+            const rhs = try self.parseTemplateBinary(bi.prec + 1);
             const node = try self.alloc.create(ast.Expr);
             node.* = .{ .binary = .{ .loc = lhs.getLoc(), .op = bi.op, .lhs = lhs, .rhs = rhs } };
             lhs = node;
