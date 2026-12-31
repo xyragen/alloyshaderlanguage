@@ -1160,8 +1160,10 @@ const Sema = struct {
         }
         if (std.mem.eql(u8, name, "threadgroup_barrier") or std.mem.eql(u8, name, "simdgroup_barrier")) {
             try self.requireArgCount(args, loc, 1, 1, name);
-            const a = try self.checkExpr(args[0]);
-            _ = a;
+            if (std.mem.eql(u8, name, "threadgroup_barrier") and self.currentStage != .kernel) {
+                return self.fail(loc, "threadgroup_barrier can only be used in a kernel function", .{});
+            }
+            _ = try self.checkExpr(args[0]);
             return self.arena.voidTy();
         }
         if (std.mem.startsWith(u8, name, "atomic_")) {
@@ -1359,6 +1361,7 @@ const Sema = struct {
                 if (!self.isNumericTy(a) and !self.isBoolTy(a)) return self.fail(loc, "function '{s}' expects numeric arguments", .{name});
                 if (!self.isNumericTy(b) and !self.isBoolTy(b)) return self.fail(loc, "function '{s}' expects numeric arguments", .{name});
                 if (!self.isNumericTy(c) and !self.isBoolTy(c)) return self.fail(loc, "function '{s}' expects numeric arguments", .{name});
+                if (std.mem.eql(u8, name, "smoothstep")) return c;
                 return a;
             }
         }
