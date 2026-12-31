@@ -48,6 +48,7 @@ const Sema = struct {
     structIds: std.StringHashMap(TypeId),
     structState: std.StringHashMap(u8),
     enumTypes: std.StringHashMap(TypeId),
+    enumMembers: std.StringHashMap(TypeId),
     aliasDecls: std.StringHashMap(*const ast.AliasDecl),
     aliasIds: std.StringHashMap(TypeId),
     aliasState: std.StringHashMap(u8),
@@ -72,6 +73,7 @@ const Sema = struct {
             .structIds = std.StringHashMap(TypeId).init(alloc),
             .structState = std.StringHashMap(u8).init(alloc),
             .enumTypes = std.StringHashMap(TypeId).init(alloc),
+            .enumMembers = std.StringHashMap(TypeId).init(alloc),
             .aliasDecls = std.StringHashMap(*const ast.AliasDecl).init(alloc),
             .aliasIds = std.StringHashMap(TypeId).init(alloc),
             .aliasState = std.StringHashMap(u8).init(alloc),
@@ -537,6 +539,7 @@ const Sema = struct {
 
     fn resolveIdent(self: *Sema, name: []const u8, loc: diag.Loc) anyerror!TypeId {
         if (self.lookupVar(name)) |v| return v.ty;
+        if (self.enumMembers.get(name)) |t| return t;
         if (self.constInts.contains(name)) return self.i32Ty();
         if (std.mem.startsWith(u8, name, "mem_flags::")) return self.u32Ty();
         if (std.mem.startsWith(u8, name, "memory_order_")) return self.u32Ty();
@@ -1990,6 +1993,10 @@ const Sema = struct {
                             next = try self.evalConst(v);
                         }
                         try self.constInts.put(m.name, next);
+                        const fullName = try std.fmt.allocPrint(self.alloc, "{s}::{s}", .{ ed.name, m.name });
+                        try self.constInts.put(fullName, next);
+                        try self.enumMembers.put(fullName, enumTy);
+                        try self.enumMembers.put(m.name, enumTy);
                         next += 1;
                     }
                 },
