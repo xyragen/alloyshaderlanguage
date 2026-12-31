@@ -152,8 +152,8 @@ pub const Expr = union(enum) {
     ternary: struct { loc: Loc, cond: *Expr, then: *Expr, else_: *Expr },
     call: struct { loc: Loc, callee: *Expr, args: []*Expr },
     index: struct { loc: Loc, base: *Expr, idx: *Expr },
-    member: struct { loc: Loc, base: *Expr, name: []const u8 },
-    cast: struct { loc: Loc, ty: TypeRef, operand: *Expr },
+    member: struct { loc: Loc, base: *Expr, name: []const u8, is_arrow: bool = false },
+    cast: struct { loc: Loc, ty: TypeRef, operand: *Expr, is_bitcast: bool = false },
     initList: struct { loc: Loc, elems: []*Expr },
 
     pub fn getLoc(self: *const Expr) Loc {
@@ -223,6 +223,7 @@ pub const EnumDecl = struct {
     loc: Loc,
     name: []const u8,
     nameLoc: Loc,
+    underlying: ?TypeRef = null,
     members: []EnumMember,
 };
 

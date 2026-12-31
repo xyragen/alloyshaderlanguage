@@ -528,6 +528,22 @@ const Parser = struct {
         return v;
     }
 
+    fn looksLikeDirectInit(self: *const Parser, ty: ast.TypeRef) bool {
+        if (!self.at(.lparen) or ty.ptrDepth != 0 or ty.isRef) return false;
+        const t1 = self.peekAt(1);
+        switch (t1.kind) {
+            .rparen, .number, .string, .lbrace, .minus, .plus, .bang, .tilde => return true,
+            .ident => {
+                if (self.peekAt(2).kind == .colonColon) return true;
+                if (std.mem.eql(u8, ty.base, "sampler")) {
+                    return !(isQualifierWord(t1.text) or self.isTypeNameTok(t1) or std.mem.eql(u8, t1.text, "sampler"));
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
     fn isDeclStart(self: *const Parser) bool {
         if (self.isAttrStart()) return true;
         const t = self.peek();
@@ -883,10 +899,11 @@ const Parser = struct {
                 continue;
             }
             if (self.at(.dot) or self.at(.arrow)) {
+                const arrow = self.at(.arrow);
                 _ = self.bump();
                 const mt = try self.expectIdent("member name");
                 const node = try self.alloc.create(ast.Expr);
-                node.* = .{ .member = .{ .loc = mt.loc, .base = base, .name = mt.text } };
+                node.* = .{ .member = .{ .loc = mt.loc, .base = base, .name = mt.text, .is_arrow = arrow } };
                 base = node;
                 continue;
             }
@@ -926,7 +943,8 @@ const Parser = struct {
             node.* = .{ .charLit = .{ .loc = t.loc, .text = t.text } };
             return node;
         }
-        if (t.kind == .ident and (std.mem.eql(u8, t.text, "static_cast") or std.mem.eql(u8, t.text, "reinterpret_cast") or std.mem.eql(u8, t.text, "const_cast"))) {
+        if (t.kind == .ident and (std.mem.eql(u8, t.text, "static_cast") or std.mem.eql(u8, t.text, "reinterpret_cast") or std.mem.eql(u8, t.text, "const_cast") or std.mem.eql(u8, t.text, "as_type"))) {
+            const isBitcast = std.mem.eql(u8, t.text, "as_type");
             _ = self.bump();
             _ = try self.expect(.lt, "'<'");
             var quals = ast.Qualifiers{};
@@ -937,7 +955,7 @@ const Parser = struct {
             const operand = try self.parseExpr();
             _ = try self.expect(.rparen, "')'");
             const node = try self.alloc.create(ast.Expr);
-            node.* = .{ .cast = .{ .loc = t.loc, .ty = ty, .operand = operand } };
+            node.* = .{ .cast = .{ .loc = t.loc, .ty = ty, .operand = operand, .is_bitcast = isBitcast } };
             return node;
         }
         if (t.kind == .ident) {
@@ -1057,10 +1075,10 @@ const Parser = struct {
             const startTok = self.bump();
             const nameTok = try self.expectIdent("enum name");
             try self.knownTypes.put(nameTok.text, {});
+            var underlying: ?ast.TypeRef = null;
             if (self.eat(.colon)) {
-                // underlying type, resolved by sema as integer
                 const q = ast.Qualifiers{};
-                _ = try self.parseTypeRef(q);
+                underlying = try self.parseTypeRef(q);
             }
             _ = try self.expect(.lbrace, "'{'");
             var members: std.ArrayList(ast.EnumMember) = .empty;
@@ -1074,7 +1092,7 @@ const Parser = struct {
             }
             _ = try self.expect(.rbrace, "'}'");
             _ = try self.expect(.semi, "';'");
-            try decls.append(self.alloc, .{ .enum_ = .{ .loc = startTok.loc, .name = nameTok.text, .nameLoc = nameTok.loc, .members = members.items } });
+            try decls.append(self.alloc, .{ .enum_ = .{ .loc = startTok.loc, .name = nameTok.text, .nameLoc = nameTok.loc, .underlying = underlying, .members = members.items } });
             return;
         }
         if (self.atKw("struct")) {
@@ -1133,11 +1151,8 @@ const Parser = struct {
 
         const ty = try self.parseTypeRef(prefix.quals);
         const nameTok = try self.expectIdent("declaration name");
-        const samplerInit = self.at(.lparen) and std.mem.eql(u8, ty.base, "sampler") and ty.ptrDepth == 0 and !ty.isRef and blk: {
-            const t1 = self.peekAt(1);
-            break :blk !(t1.kind == .ident and (isQualifierWord(t1.text) or self.isTypeNameTok(t1) or std.mem.eql(u8, t1.text, "sampler")));
-        };
-        if (self.at(.lparen) and !samplerInit) {
+        const directInit = self.looksLikeDirectInit(ty);
+        if (self.at(.lparen) and !directInit) {
             const params = try self.parseParamList();
             var body: ?*ast.Stmt = null;
             if (self.eat(.semi)) {
@@ -1161,7 +1176,7 @@ const Parser = struct {
             } });
             return;
         }
-        if (samplerInit) {
+        if (directInit) {
             const initExpr = try self.parseDirectInit(nameTok.loc, ty.base);
             _ = try self.expect(.semi, "';'");
             const v = try self.alloc.create(ast.VarDecl);
