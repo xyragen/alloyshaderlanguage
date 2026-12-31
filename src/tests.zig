@@ -403,6 +403,125 @@ test "include loader resolves quoted includes" {
     try std.testing.expect(std.mem.indexOf(u8, out, "float sum(Pair p) {") != null);
 }
 
+test "as_type bitcast and pointer arrow access" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\struct Item { float value; float3 pos; };
+        \\uint floatBits(float x) { return as_type<uint>(x); }
+        \\float readItem(device Item* items [[buffer(0)]], uint i) {
+        \\    device Item* it = items + i;
+        \\    it++;
+        \\    --it;
+        \\    it += 1;
+        \\    return it->value + items->value;
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return as_type<uint>(x);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "device Item* it = items + i;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "it->value + items->value") != null);
+}
+
+test "rejects as_type size mismatch" {
+    try expectCompileError("uint2 f(float x) { return as_type<uint2>(x); }");
+}
+
+test "constant buffer is read only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\kernel void k(constant float* data [[buffer(0)]],
+        \\              device float* out [[buffer(1)]],
+        \\              uint gid [[thread_position_in_grid]]) {
+        \\    out[gid] = data[gid] * 2.0;
+        \\}
+    ;
+    _ = try compileOk(arena, src);
+    try expectCompileError(
+        \\kernel void k(constant float* data [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    data[gid] = 1.0;
+        \\}
+    );
+}
+
+test "pragma once include guard" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const GuardLoader = struct {
+        fn load(ctx: *anyopaque, alloc: std.mem.Allocator, including_file: []const u8, path: []const u8) ?[]const u8 {
+            _ = ctx;
+            _ = including_file;
+            if (std.mem.endsWith(u8, path, "guard.asl")) {
+                return alloc.dupe(u8, "#pragma once\nstruct Guard { float x; };\n") catch null;
+            }
+            return null;
+        }
+    };
+    var ctx: u8 = 0;
+    const loader = compiler.IncludeLoader{ .ctx = &ctx, .loadFn = GuardLoader.load };
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    const src =
+        \\#include "guard.asl"
+        \\#include "guard.asl"
+        \\float use(Guard g) { return g.x; }
+    ;
+    const out = try compiler.compile(arena, "main.asl", src, loader, &rep);
+    try std.testing.expect(std.mem.indexOf(u8, out, "struct Guard {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "#pragma once") == null);
+}
+
+test "enum underlying type and global direct init" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\enum Flags : uint { NONE = 0, READ = 1, WRITE = 2 };
+        \\constant float kScale(2.0);
+        \\float apply(float x) { return x * kScale; }
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "enum Flags : uint {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "constant float kScale = float(2.0);") != null);
+}
+
+test "extended math and simdgroup builtins" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\float4 mathTest(float4 a, float4 b) {
+        \\    float4 c = fast::sin(a) + saturate(b);
+        \\    uint4 bits = as_type<uint4>(c);
+        \\    uint count = popcount(bits.x) + clz(bits.y) + rotate(bits.z, 3u);
+        \\    float4 r = mix(a, b, 0.5) * float(count);
+        \\    return normalize(r) + cbrt(a) + frac(b);
+        \\}
+        \\kernel void reduce(device float* data [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    float total = simd_sum(data[gid]);
+        \\    if (simd_is_first()) { data[gid] = total; }
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "fast::sin(a) + saturate(b)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "as_type<uint4>(c)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float total = simd_sum(data[gid]);") != null);
+}
+
+test "unary minus does not merge with negative operands" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src = "float f(float x) { return - -x + -(-x); }";
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "-(-x) + -(-x)") != null);
+}
+
 test "nested vector and matrix templates" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

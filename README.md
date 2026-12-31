@@ -41,6 +41,15 @@ Run the tests with `zig build test`.
 - Attributes include buffer, texture, sampler, attribute, user, stage_in,
   position, color, depth, point_size, flat and the thread builtins.
 
+## Notes
+
+- `as_type<T>(value)` reinterprets bits between equal sized scalar and vector
+  types.
+- Pointers support indexing, arithmetic, `++`, `--`, `+=`, `-=` and `->`.
+- `constant` address space buffers are read only.
+- Included files can use `#pragma once` as an include guard.
+- Enums can declare an integer underlying type, for example `enum Flags : uint`.
+
 ## Compiler library API
 
 `src/compiler.zig` exposes `compile(alloc, filename, source, loader, reporter)`.
