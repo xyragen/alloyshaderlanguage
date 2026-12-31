@@ -61,17 +61,21 @@ desktop OpenGL 4.5 after removing the `set` layout qualifiers.
   Vulkan 1.1 or newer (SPIR-V 1.3). Validate with
   `glslangValidator --target-env vulkan1.1 -V ...`.
 - `half` values map to `float` because GLSL 450 has no half scalar type.
-- Entry point buffer pointers become SSBO arrays. Helper pointer parameters
-  are specialised per buffer: the function keeps its normal parameters and
-  gets an extra integer base offset parameter for each pointer. Calls may pass
-  a buffer parameter, a buffer plus an offset, or the address of a buffer
-  element, for example `helper(data)`, `helper(data + 4)` or `helper(&data[i])`.
-  Helpers with pointer parameters can call other pointer helpers.
+- Entry point buffer pointers become SSBO arrays and `threadgroup` arrays
+  become GLSL `shared` arrays. Helper pointer parameters are specialised per
+  backing array: the function keeps its normal parameters and gets an extra
+  integer base offset parameter for each pointer. Calls may pass a buffer or
+  threadgroup array, an offset array pointer, or the address of an array
+  element, for example `helper(data)`, `helper(data + 4)` or
+  `helper(&data[i])`. Helpers with pointer parameters can call other pointer
+  helpers.
 - Pointer locals, pointer-to-pointer parameters and static local variables are
   reported as GLSL target errors. A pointer argument to a helper must come
-  from an entry point buffer parameter or from another specialised pointer
-  parameter.
+  from an entry point buffer parameter, a `threadgroup` array, or from another
+  specialised pointer parameter.
 - Buffer blocks use `std430` for storage and `std140` for uniform references.
+  Host code must fill descriptors with the GLSL `std430`/`std140` layout for
+  the emitted types.
 
 ## Language notes
 
@@ -97,7 +101,11 @@ desktop OpenGL 4.5 after removing the `set` layout qualifiers.
 - Struct, vector and matrix temporary construction works with braces, for
   example `return FragOut{ color };` and `float4{ x, y, z, 1.0 }`.
 - `atomic_int` and `atomic_uint` support fetch, load, store, exchange and
-  compare-exchange operations in the GLSL target.
+  compare-exchange operations in the GLSL target. Atomics work on buffer
+  members and `threadgroup` scalars or arrays.
+- `addsat`, `subsat`, `erf` and `erfc` lower to generated GLSL helper functions
+  for scalar and vector inputs. `tgamma`, `lgamma` and `nextafter` report a
+  target error.
 - Depth textures, array textures and cube depth textures support
   `sample_compare` lowering to shadow samplers.
 - `sizeof(Type)` works in constant expressions. `static_assert(cond, "message")`

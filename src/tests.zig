@@ -886,3 +886,82 @@ test "glsl depth compare array textures and isfinite" {
     try std.testing.expect(std.mem.indexOf(u8, out, "texture(samplerCubeShadow(cube, s), vec4(vec3(0.1, 0.2, 0.3), 0.4))") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "equal(not(isnan(v)), not(isinf(v)))") != null);
 }
+
+test "glsl auto infers matrices vectors and shadow compare types" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\fragment float4 frag(float4 p [[position]], constant float4x4& mvp [[buffer(0)]], depth2d<float> sh [[texture(0)]], sampler s [[sampler(0)]]) {
+        \\    auto a = mvp * p;
+        \\    auto b = a.xy;
+        \\    auto c = sh.sample_compare(s, b, 0.5);
+        \\    auto t = step(0.5, p.xyz);
+        \\    auto u = smoothstep(0.0, 1.0, p.xyz);
+        \\    auto m = float2x2(1.0, 2.0, 3.0, 4.0) * float2(1.0, 1.0);
+        \\    auto n = float2(1.0, 2.0) * float2x2(1.0, 2.0, 3.0, 4.0);
+        \\    return float4(c + t.x + u.x, m.x + n.x, a.w, 1.0);
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec4 a = mvp * p;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec2 b = a.xy;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float c = texture(sampler2DShadow(sh, s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec3 t = step(0.5, p.xyz);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec3 u = smoothstep(0.0, 1.0, p.xyz);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec2 m = mat2x2(1.0, 2.0, 3.0, 4.0) * vec2(1.0, 1.0);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "vec2 n = vec2(1.0, 2.0) * mat2x2(1.0, 2.0, 3.0, 4.0);") != null);
+}
+
+test "glsl lowers saturating arithmetic erf and literal suffixes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\fragment float4 frag(float4 p [[position]]) {
+        \\    int a = addsat(2000000000, 2000000000);
+        \\    int b = subsat(-2000000000, 2000000000);
+        \\    int2 v = subsat(int2(a, b), int2(1, 2));
+        \\    float2 d = erf(p.xy);
+        \\    float e = erfc(p.z) + 1.0f;
+        \\    int ch = 'A';
+        \\    return float4(float(v.x), d.x, e, float(ch));
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ivec2 alloySubSat(ivec2 a, ivec2 b)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alloyAddSat(2000000000, 2000000000)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alloySubSat(ivec2(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alloyErf(p.xy)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alloyErfc(p.z) + 1.0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "int ch = 65;") != null);
+}
+
+test "glsl threadgroup pointer helpers shared atomics and inline barrier" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\struct Counter { uint value; int delta; };
+        \\float reduce4(threadgroup float* tile, uint tid) {
+        \\    return tile[tid] + tile[tid + 64];
+        \\}
+        \\kernel void k(device Counter* c [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    threadgroup float tile[128];
+        \\    threadgroup atomic_uint localCount;
+        \\    tile[gid] = float(gid);
+        \\    atomic_fetch_add_explicit(&c[gid].value, 1u, memory_order_relaxed);
+        \\    atomic_fetch_add_explicit(localCount, 1u, memory_order_relaxed);
+        \\    if (gid > 2) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    c[gid].delta = int(reduce4(tile, gid) + float(localCount));
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "shared float tile[128];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "shared uint localCount;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "int _alloyBase_tile, uint tid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "tile[_alloyBase_tile + int(tid)]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "atomicAdd(c[int(gid)].value, uint(1u));") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "atomicAdd(localCount, uint(1u));") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "if (gid > 2) { memoryBarrierShared(); barrier(); }") != null);
+}

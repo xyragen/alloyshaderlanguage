@@ -798,6 +798,132 @@ const Gen = struct {
         }
     }
 
+    fn exprHasBuiltin(e: *const ast.Expr, names: []const []const u8) bool {
+        switch (e.*) {
+            .unary => |u| return exprHasBuiltin(u.operand, names),
+            .binary => |b| return exprHasBuiltin(b.lhs, names) or exprHasBuiltin(b.rhs, names),
+            .assign => |a| return exprHasBuiltin(a.lhs, names) or exprHasBuiltin(a.rhs, names),
+            .ternary => |t| return exprHasBuiltin(t.cond, names) or exprHasBuiltin(t.then, names) or exprHasBuiltin(t.else_, names),
+            .call => |c| {
+                if (calleeBuiltinName(e)) |n| {
+                    for (names) |want| if (std.mem.eql(u8, n, want)) return true;
+                }
+                if (exprHasBuiltin(c.callee, names)) return true;
+                for (c.args) |a| if (exprHasBuiltin(a, names)) return true;
+                return false;
+            },
+            .index => |ix| return exprHasBuiltin(ix.base, names) or exprHasBuiltin(ix.idx, names),
+            .member => |m| return exprHasBuiltin(m.base, names),
+            .cast => |c| return exprHasBuiltin(c.operand, names),
+            .initList => |il| {
+                for (il.elems) |el| if (exprHasBuiltin(el, names)) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn stmtHasBuiltin(s: *const ast.Stmt, names: []const []const u8) bool {
+        switch (s.*) {
+            .block => |b| {
+                for (b.stmts) |st| if (stmtHasBuiltin(st, names)) return true;
+                return false;
+            },
+            .varDecl => |decls| {
+                for (decls) |v| if (v.init) |ini| if (exprHasBuiltin(ini, names)) return true;
+                return false;
+            },
+            .expr => |ex| return exprHasBuiltin(ex.e, names),
+            .ifStmt => |i| {
+                if (exprHasBuiltin(i.cond, names) or stmtHasBuiltin(i.then, names)) return true;
+                if (i.else_) |el| return stmtHasBuiltin(el, names);
+                return false;
+            },
+            .forStmt => |f| {
+                if (f.init) |ini| if (stmtHasBuiltin(ini, names)) return true;
+                if (f.cond) |c| if (exprHasBuiltin(c, names)) return true;
+                if (f.step) |st| if (exprHasBuiltin(st, names)) return true;
+                return stmtHasBuiltin(f.body, names);
+            },
+            .whileStmt => |wh| return exprHasBuiltin(wh.cond, names) or stmtHasBuiltin(wh.body, names),
+            .doWhileStmt => |dw| return stmtHasBuiltin(dw.body, names) or exprHasBuiltin(dw.cond, names),
+            .switchStmt => |sw| return exprHasBuiltin(sw.cond, names) or stmtHasBuiltin(sw.body, names),
+            .returnStmt => |r| if (r.value) |v| return exprHasBuiltin(v, names) else return false,
+            else => return false,
+        }
+    }
+
+    fn unitHasBuiltin(self: *Gen, names: []const []const u8) bool {
+        for (self.unit.decls) |*d| {
+            if (d.* != .func) continue;
+            if (d.func.body) |b| if (stmtHasBuiltin(b, names)) return true;
+        }
+        return false;
+    }
+
+    fn exprUsesSatArith(e: *const ast.Expr) bool {
+        switch (e.*) {
+            .unary => |u| return exprUsesSatArith(u.operand),
+            .binary => |b| return exprUsesSatArith(b.lhs) or exprUsesSatArith(b.rhs),
+            .assign => |a| return exprUsesSatArith(a.lhs) or exprUsesSatArith(a.rhs),
+            .ternary => |t| return exprUsesSatArith(t.cond) or exprUsesSatArith(t.then) or exprUsesSatArith(t.else_),
+            .call => |c| {
+                if (calleeBuiltinName(e)) |n| {
+                    if (std.mem.eql(u8, n, "addsat") or std.mem.eql(u8, n, "subsat")) return true;
+                }
+                if (exprUsesSatArith(c.callee)) return true;
+                for (c.args) |a| if (exprUsesSatArith(a)) return true;
+                return false;
+            },
+            .index => |ix| return exprUsesSatArith(ix.base) or exprUsesSatArith(ix.idx),
+            .member => |m| return exprUsesSatArith(m.base),
+            .cast => |c| return exprUsesSatArith(c.operand),
+            .initList => |il| {
+                for (il.elems) |el| if (exprUsesSatArith(el)) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn stmtUsesSatArith(s: *const ast.Stmt) bool {
+        switch (s.*) {
+            .block => |b| {
+                for (b.stmts) |st| if (stmtUsesSatArith(st)) return true;
+                return false;
+            },
+            .varDecl => |decls| {
+                for (decls) |v| if (v.init) |ini| if (exprUsesSatArith(ini)) return true;
+                return false;
+            },
+            .expr => |ex| return exprUsesSatArith(ex.e),
+            .ifStmt => |i| {
+                if (exprUsesSatArith(i.cond) or stmtUsesSatArith(i.then)) return true;
+                if (i.else_) |el| return stmtUsesSatArith(el);
+                return false;
+            },
+            .forStmt => |f| {
+                if (f.init) |ini| if (stmtUsesSatArith(ini)) return true;
+                if (f.cond) |c| if (exprUsesSatArith(c)) return true;
+                if (f.step) |st| if (exprUsesSatArith(st)) return true;
+                return stmtUsesSatArith(f.body);
+            },
+            .whileStmt => |wh| return exprUsesSatArith(wh.cond) or stmtUsesSatArith(wh.body),
+            .doWhileStmt => |dw| return stmtUsesSatArith(dw.body) or exprUsesSatArith(dw.cond),
+            .switchStmt => |sw| return exprUsesSatArith(sw.cond) or stmtUsesSatArith(sw.body),
+            .returnStmt => |r| if (r.value) |v| return exprUsesSatArith(v) else return false,
+            else => return false,
+        }
+    }
+
+    fn unitUsesSatArith(self: *Gen) bool {
+        for (self.unit.decls) |*d| {
+            if (d.* != .func) continue;
+            if (d.func.body) |b| if (stmtUsesSatArith(b)) return true;
+        }
+        return false;
+    }
+
     fn exprUsesAtomicCas(e: *const ast.Expr) bool {
         switch (e.*) {
             .unary => |u| return exprUsesAtomicCas(u.operand),
@@ -1000,7 +1126,7 @@ const Gen = struct {
             if (p.ty.ptrDepth == 0) continue;
             const parg = (try self.resolvePtrArg(args[idx], ctx)) orelse {
                 if (has_nonptr) return;
-                return self.err(args[idx].getLoc(), "pointer argument to helper '{s}' must come from a buffer parameter, buffer plus offset, or address of a buffer element in GLSL output", .{f.name});
+                return self.err(args[idx].getLoc(), "pointer argument to helper '{s}' must come from a buffer or threadgroup array, an offset, or the address of a buffer element in GLSL output", .{f.name});
             };
             try buffers.append(self.alloc, parg.buf);
             base_slice[idx] = parg.base_text;
@@ -1111,6 +1237,9 @@ const Gen = struct {
             const pn = p.name orelse continue;
             try ctx.put(pn, .{ .buf = try std.fmt.allocPrint(self.alloc, "{s}", .{self.sanitize(pn)}), .base = null });
         }
+        for (self.hoistedShared.items) |v| {
+            try ctx.put(v.name, .{ .buf = try std.fmt.allocPrint(self.alloc, "{s}", .{self.sanitize(v.name)}), .base = null });
+        }
         if (entry.body) |b| try self.scanStmtCalls(b, &ctx);
     }
 
@@ -1205,6 +1334,8 @@ const Gen = struct {
         const hasTexture = self.unitHasTexture(entry);
         const usesSimd = self.unitUsesSimd();
         const usesCas = self.unitUsesAtomicCas();
+        const usesSat = self.unitUsesSatArith();
+        const usesErf = self.unitHasBuiltin(&.{ "erf", "erfc" });
 
         var aw: std.Io.Writer.Allocating = .init(self.alloc);
         defer aw.deinit();
@@ -1221,6 +1352,44 @@ const Gen = struct {
         if (usesCas) {
             try w.writeAll("bool alloyAtomicCAS(uint old, inout uint expected) {\n    bool ok = old == expected;\n    if (!ok) expected = old;\n    return ok;\n}\n");
             try w.writeAll("bool alloyAtomicCAS(int old, inout int expected) {\n    bool ok = old == expected;\n    if (!ok) expected = old;\n    return ok;\n}\n");
+        }
+        if (usesSat) {
+            try w.writeAll("int alloyAddSat(int a, int b) {\n    if (b > 0 && a > 2147483647 - b) return 2147483647;\n    if (b < 0 && a < (-2147483647 - 1) - b) return -2147483647 - 1;\n    return a + b;\n}\n");
+            try w.writeAll("uint alloyAddSat(uint a, uint b) {\n    return (a > 4294967295u - b) ? 4294967295u : a + b;\n}\n");
+            try w.writeAll("int alloySubSat(int a, int b) {\n    if (b < 0 && a > 2147483647 + b) return 2147483647;\n    if (b > 0 && a < (-2147483647 - 1) + b) return -2147483647 - 1;\n    return a - b;\n}\n");
+            try w.writeAll("uint alloySubSat(uint a, uint b) {\n    return (a < b) ? 0u : a - b;\n}\n");
+            const vec_types = [_][]const u8{ "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4" };
+            const components = "xyzw";
+            for (vec_types) |ct| {
+                const n: usize = ct[ct.len - 1] - '0';
+                for ([_][]const u8{ "alloyAddSat", "alloySubSat" }) |fn_name| {
+                    try w.print("{s} {s}({s} a, {s} b) {{ return {s}(", .{ ct, fn_name, ct, ct, ct });
+                    var ci: usize = 0;
+                    while (ci < n) : (ci += 1) {
+                        if (ci > 0) try w.writeAll(", ");
+                        try w.print("{s}(a.{c}, b.{c})", .{ fn_name, components[ci], components[ci] });
+                    }
+                    try w.writeAll("); }\n");
+                }
+            }
+        }
+        if (usesErf) {
+            try w.writeAll("float alloyErf(float x) {\n    float ax = abs(x);\n    float t = 1.0 / (1.0 + 0.3275911 * ax);\n    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-ax * ax);\n    return sign(x) * y;\n}\n");
+            try w.writeAll("float alloyErfc(float x) {\n    float ax = abs(x);\n    float t = 1.0 / (1.0 + 0.3275911 * ax);\n    float y = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-ax * ax);\n    return x >= 0.0 ? y : 2.0 - y;\n}\n");
+            const fvecs = [_][]const u8{ "vec2", "vec3", "vec4" };
+            const components = "xyzw";
+            for (fvecs) |ct| {
+                const n: usize = ct[ct.len - 1] - '0';
+                for ([_][]const u8{ "alloyErf", "alloyErfc" }) |fn_name| {
+                    try w.print("{s} {s}({s} v) {{ return {s}(", .{ ct, fn_name, ct, ct });
+                    var ci: usize = 0;
+                    while (ci < n) : (ci += 1) {
+                        if (ci > 0) try w.writeAll(", ");
+                        try w.print("{s}(v.{c})", .{ fn_name, components[ci] });
+                    }
+                    try w.writeAll("); }\n");
+                }
+            }
         }
         try w.writeByte('\n');
 
@@ -1971,8 +2140,18 @@ const Gen = struct {
                 try w.writeByte(';');
             },
             .expr => |ex| {
-                try self.writeExpr(w, ex.e, 1);
-                try w.writeByte(';');
+                var is_barrier = false;
+                if (ex.e.* == .call and ex.e.call.callee.* == .ident) {
+                    is_barrier = std.mem.eql(u8, stripNamespace(ex.e.call.callee.ident.name), "threadgroup_barrier");
+                }
+                if (is_barrier) {
+                    try w.writeAll("{ ");
+                    try self.writeExprStmt(w, ex.e);
+                    try w.writeAll("; }");
+                } else {
+                    try self.writeExpr(w, ex.e, 1);
+                    try w.writeByte(';');
+                }
             },
             .ifStmt => |i| {
                 try w.writeAll("if (");
@@ -2387,6 +2566,35 @@ const Gen = struct {
                         if (ri.ptrBuf) return ri;
                         return .{ .gtype = try self.promoteGType(li.gtype, ri.gtype), .isBool = li.isBool and ri.isBool };
                     },
+                    .mul => {
+                        if (li.gtype) |lg| {
+                            if (isMatGType(lg) and lg.len >= 6) {
+                                const is_double = std.mem.startsWith(u8, lg, "dmat");
+                                if (ri.gtype) |rg| {
+                                    if (vecLenOf(rg) != null) {
+                                        const rows = if (is_double) lg[6] else lg[5];
+                                        const prefix = if (is_double) "dvec" else "vec";
+                                        return .{ .gtype = try std.fmt.allocPrint(self.alloc, "{s}{c}", .{ prefix, rows }) };
+                                    }
+                                }
+                                return .{ .gtype = lg };
+                            }
+                        }
+                        if (ri.gtype) |rg| {
+                            if (isMatGType(rg) and rg.len >= 6) {
+                                const is_double = std.mem.startsWith(u8, rg, "dmat");
+                                if (li.gtype) |lg| {
+                                    if (vecLenOf(lg) != null) {
+                                        const cols = if (is_double) rg[4] else rg[3];
+                                        const prefix = if (is_double) "dvec" else "vec";
+                                        return .{ .gtype = try std.fmt.allocPrint(self.alloc, "{s}{c}", .{ prefix, cols }) };
+                                    }
+                                }
+                                return .{ .gtype = rg };
+                            }
+                        }
+                        return .{ .gtype = try self.promoteGType(li.gtype, ri.gtype), .isBool = li.isBool and ri.isBool };
+                    },
                     else => return .{ .gtype = try self.promoteGType(li.gtype, ri.gtype), .isBool = li.isBool and ri.isBool },
                 }
             },
@@ -2438,6 +2646,13 @@ const Gen = struct {
                     const m = c.callee.member;
                     const base = try self.exprInfo(m.base);
                     if (base.tex) |ti| {
+                        if (std.mem.eql(u8, m.name, "sample_compare")) {
+                            return .{ .gtype = switch (ti.sample) {
+                                .f16, .f32 => "float",
+                                .i32 => "int",
+                                .u32 => "uint",
+                            }, .isBool = false };
+                        }
                         if (isTexSampleMethod(m.name) or std.mem.eql(u8, m.name, "read") or std.mem.eql(u8, m.name, "gather") or std.mem.eql(u8, m.name, "gather_compare")) {
                             return .{ .gtype = texColorGType(ti) };
                         }
@@ -2521,7 +2736,15 @@ const Gen = struct {
                     }
                     return .{};
                 }
-                if (std.mem.eql(u8, name, "select") or std.mem.eql(u8, name, "clamp") or std.mem.eql(u8, name, "mix") or std.mem.eql(u8, name, "smoothstep") or std.mem.eql(u8, name, "fma") or std.mem.eql(u8, name, "step") or std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "pow") or std.mem.eql(u8, name, "modf")) {
+                if (std.mem.eql(u8, name, "step")) {
+                    if (c.args.len > 1) return self.exprInfo(c.args[1]);
+                    return .{};
+                }
+                if (std.mem.eql(u8, name, "smoothstep")) {
+                    if (c.args.len > 2) return self.exprInfo(c.args[2]);
+                    return .{};
+                }
+                if (std.mem.eql(u8, name, "select") or std.mem.eql(u8, name, "clamp") or std.mem.eql(u8, name, "mix") or std.mem.eql(u8, name, "fma") or std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "pow") or std.mem.eql(u8, name, "modf")) {
                     if (c.args.len > 0) return self.exprInfo(c.args[0]);
                     return .{};
                 }
@@ -2570,8 +2793,24 @@ const Gen = struct {
     fn writeFloatLit(self: *Gen, w: *Writer, text: []const u8) !void {
         _ = self;
         var end = text.len;
-        if (end > 0 and (text[end - 1] == 'h' or text[end - 1] == 'H')) end -= 1;
+        while (end > 0 and (text[end - 1] == 'h' or text[end - 1] == 'H' or text[end - 1] == 'f' or text[end - 1] == 'F')) end -= 1;
         try w.writeAll(text[0..end]);
+    }
+
+    fn charLitValue(text: []const u8) i64 {
+        if (text.len < 3) return 0;
+        if (text[1] == '\\' and text.len >= 4) {
+            return switch (text[2]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => 0,
+                '\\' => '\\',
+                '\'' => '\'',
+                else => text[2],
+            };
+        }
+        return text[1];
     }
 
     fn writePointerLValue(self: *Gen, w: *Writer, e: *const ast.Expr) anyerror!void {
@@ -2744,7 +2983,7 @@ const Gen = struct {
             .floatLit => |lit| try self.writeFloatLit(w, lit.text),
             .boolLit => |lit| try w.writeAll(if (lit.value) "true" else "false"),
             .stringLit => |lit| return self.err(lit.loc, "string literals are not supported in GLSL output", .{}),
-            .charLit => |lit| return self.err(lit.loc, "character literals are not supported in GLSL output", .{}),
+            .charLit => |lit| try w.print("{d}", .{charLitValue(lit.text)}),
             .ident => |id| {
                 if (self.lookup(id.name) == null) {
                     if (self.enumBareNames.get(id.name)) |qual| {
@@ -3241,7 +3480,19 @@ const Gen = struct {
             try w.writeByte(')');
             return;
         }
-        const unsupported = [_][]const u8{ "erf", "erfc", "tgamma", "lgamma", "nextafter", "addsat", "subsat" };
+        if (std.mem.eql(u8, name, "addsat") or std.mem.eql(u8, name, "subsat")) {
+            try w.writeAll(if (std.mem.eql(u8, name, "addsat")) "alloyAddSat(" else "alloySubSat(");
+            try self.writeArgs(w, args, 0);
+            try w.writeByte(')');
+            return;
+        }
+        if (std.mem.eql(u8, name, "erf") or std.mem.eql(u8, name, "erfc")) {
+            try w.writeAll(if (std.mem.eql(u8, name, "erf")) "alloyErf(" else "alloyErfc(");
+            try self.writeArgs(w, args, 0);
+            try w.writeByte(')');
+            return;
+        }
+        const unsupported = [_][]const u8{ "tgamma", "lgamma", "nextafter" };
         for (unsupported) |u| {
             if (std.mem.eql(u8, name, u)) return self.err(loc, "builtin '{s}' has no GLSL 450 equivalent", .{name});
         }
@@ -3308,7 +3559,12 @@ const Gen = struct {
             .unary => |u| if (u.op == .addrOf) {
                 switch (u.operand.*) {
                     .index => |ix| {
-                        try self.writePointerAccess(w, ix.base, ix.idx);
+                        const bi = try self.exprInfo(ix.base);
+                        if (bi.ptrBuf) {
+                            try self.writePointerAccess(w, ix.base, ix.idx);
+                        } else {
+                            try self.writeExpr(w, u.operand, 15);
+                        }
                         return;
                     },
                     else => return self.writeExpr(w, u.operand, 15),
@@ -3319,6 +3575,12 @@ const Gen = struct {
                     if (s.kind == .buffer_array) {
                         try self.writePointerAccess(w, e, null);
                         return;
+                    }
+                    if (s.kind == .value and s.rank == 0 and s.gtype != null) {
+                        if (std.mem.eql(u8, s.gtype.?, "uint") or std.mem.eql(u8, s.gtype.?, "int")) {
+                            try self.writeExpr(w, e, 15);
+                            return;
+                        }
                     }
                 }
                 return self.err(id.loc, "atomic target must be a buffer element in GLSL output", .{});
