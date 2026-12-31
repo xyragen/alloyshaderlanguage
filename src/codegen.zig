@@ -232,6 +232,11 @@ fn printExpr(w: *Writer, e: *const ast.Expr, minPrec: u8) anyerror!void {
                 try printExpr(w, c.operand, 13);
             }
         },
+        .sizeofType => |st| {
+            try w.writeAll("sizeof(");
+            try printTypeRef(w, &st.ty);
+            try w.writeByte(')');
+        },
         .initList => |il| {
             try w.writeAll("{ ");
             for (il.elems, 0..) |el, idx| {
@@ -378,6 +383,7 @@ fn printStmt(w: *Writer, s: *const ast.Stmt, depth: u32) anyerror!void {
             try writeIndent(w, depth);
             try w.writeAll("continue;\n");
         },
+        .staticAssert => {},
         .empty => {
             try writeIndent(w, depth);
             try w.writeAll(";\n");
@@ -464,6 +470,7 @@ fn printInlineStmt(w: *Writer, s: *const ast.Stmt, depth: u32) anyerror!void {
         },
         .breakStmt => try w.writeAll("break;"),
         .continueStmt => try w.writeAll("continue;"),
+        .staticAssert => try w.writeByte(';'),
         .empty => try w.writeByte(';'),
     }
 }
@@ -616,6 +623,7 @@ pub fn generate(alloc: std.mem.Allocator, unit: *const ast.Unit) ![]u8 {
             },
             .alias => |*ad| try printAlias(w, ad, 0),
             .enum_ => |*ed| try printEnum(w, ed, 0),
+            .static_assert => continue,
             .raw => unreachable,
         }
     }
