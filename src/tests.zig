@@ -548,6 +548,94 @@ test "rejects unknown type in sizeof" {
     try expectCompileError("uint f() { return sizeof(Missing); }");
 }
 
+test "reference parameters overloads and auto" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\void scale(float& x, float s) { x *= s; }
+        \\float add(float a, float b) { return a + b; }
+        \\float3 add(float3 a, float3 b) { return a + b; }
+        \\float use() {
+        \\    auto v = 3.0;
+        \\    scale(v, 2.0);
+        \\    auto w = add(float3(1.0), float3(2.0));
+        \\    return add(v, w.x);
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "void scale(float& x, float s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "auto v = 3.0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "auto w = add(float3(1.0), float3(2.0));") != null);
+}
+
+test "rejects non lvalue reference argument" {
+    try expectCompileError(
+        \\void scale(float& x) { x = 1.0; }
+        \\void f() { scale(2.0); }
+    );
+}
+
+test "rejects const argument for mutable reference" {
+    try expectCompileError(
+        \\void scale(float& x) { x *= 2.0; }
+        \\float f() { const float v = 1.0; scale(v); return v; }
+    );
+}
+
+test "rejects ambiguous overload call" {
+    try expectCompileError(
+        \\float pick(float x) { return x; }
+        \\float pick(double x) { return float(x); }
+        \\float f() { return pick(1); }
+    );
+}
+
+test "rejects stage mismatched builtin attributes" {
+    try expectCompileError(
+        \\vertex float4 v(uint gid [[thread_position_in_grid]]) { return float4(0.0); }
+    );
+    try expectCompileError(
+        \\kernel void k(uint vid [[vertex_id]]) { }
+    );
+}
+
+test "rejects texture sample without coordinates" {
+    try expectCompileError(
+        \\fragment float4 f(texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+        \\    return tex.sample(s);
+        \\}
+    );
+}
+
+test "nested template cast and array template parameter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\float4 toVec(float4 x) { return static_cast<vec<float, 4>>(x); }
+        \\float sumPairs(array<vec<float, 4>, 2> a) { return a[0].x + a[1].y; }
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return (vec<float, 4>)x;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "array<vec<float, 4>, 2> a") != null);
+}
+
+test "macro stringize and token paste" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\#define STR(x) #x
+        \\#define CAT(a, b) a ## b
+        \\#define WRAP(v) CAT(v, Value)
+        \\static_assert(1 == 1, STR(ok));
+        \\float WRAP(My)(float x) { return x; }
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float MyValue(float x)") != null);
+}
+
 test "nested vector and matrix templates" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

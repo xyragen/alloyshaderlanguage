@@ -51,6 +51,11 @@ Run the tests with `zig build test`.
 - Enums can declare an integer underlying type, for example `enum Flags : uint`.
 - `sizeof(Type)` works in constant expressions. `static_assert(cond, "message")`
   is checked at compile time at file scope and inside functions.
+- Reference parameters bind lvalues. Overloaded calls report ambiguity.
+- Local `auto` variables deduce their type from the initializer.
+- Macros support stringizing (`#`) and token pasting (`##`).
+- Entry point builtin attributes and texture method argument counts are
+  checked per shader stage.
 
 ## Compiler library API
 
