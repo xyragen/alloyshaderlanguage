@@ -219,7 +219,7 @@ const Sema = struct {
             .bool_ => "bool",
             .int_ => t.scalar.name(),
             .float_ => t.scalar.name(),
-            .atomic => "atomic_uint",
+            .atomic => if (t.scalar == .i32) "atomic_int" else "atomic_uint",
             .vector => blk: {
                 const e = self.arena.get(t.elem).scalar;
                 const len = t.len;
@@ -404,6 +404,8 @@ const Sema = struct {
             id = self.arena.sampler();
         } else if (std.mem.eql(u8, name, "atomic_uint")) {
             id = self.arena.atomic();
+        } else if (std.mem.eql(u8, name, "atomic_int")) {
+            id = self.arena.atomicInt();
         } else if (std.mem.eql(u8, name, "vec") or std.mem.eql(u8, name, "mat") or std.mem.eql(u8, name, "array")) {
             if (std.mem.eql(u8, name, "vec")) {
                 if (tr.templateArgs.len != 2) return self.fail(tr.loc, "'vec' needs a scalar type and a length", .{});
@@ -1169,7 +1171,7 @@ const Sema = struct {
             const ft = self.arena.get(first).*;
             if (ft.kind == .pointer) {
                 const pt = self.arena.get(ft.elem).*;
-                if (pt.kind == .atomic) result = self.u32Ty() else result = ft.elem;
+                if (pt.kind == .atomic) result = self.scalarId(pt.scalar) else result = ft.elem;
             }
             if (std.mem.eql(u8, name, "atomic_store_explicit")) return self.arena.voidTy();
             if (std.mem.eql(u8, name, "atomic_compare_exchange_weak_explicit") or std.mem.eql(u8, name, "atomic_compare_exchange_strong_explicit")) return self.boolTy();
@@ -1230,8 +1232,8 @@ const Sema = struct {
             "tanh",     "sqrt",     "rsqrt",    "exp",    "exp2",     "exp10",   "log",   "log2",
             "log10",    "log1p",    "floor",    "ceil",   "round",    "trunc",   "fract", "frac",
             "sign",     "abs",      "fabs",     "saturate", "radians", "degrees", "dfdx", "dfdy",
-            "fwidth",   "normalize", "cbrt",    "erf",    "erfc",     "tgamma",  "lgamma", "rint",
-            "nearbyint", "lrint",   "lround",
+            "fwidth",               "normalize", "cbrt",    "erf",    "erfc",     "tgamma",  "lgamma", "rint",
+            "nearbyint", "lrint",   "lround", "asinh", "acosh", "atanh",
         };
         for (sameShapeUnary) |fn_name| {
             if (std.mem.eql(u8, name, fn_name)) {
@@ -1327,7 +1329,7 @@ const Sema = struct {
         }
         const sameShapeBinary = [_][]const u8{
             "pow", "fmod", "atan2", "copysign", "min", "max", "step", "hypot",
-            "remainder", "nextafter", "absdiff", "addsat", "subsat",
+            "remainder", "nextafter", "absdiff", "addsat", "subsat", "powr", "fmin", "fmax",
         };
         for (sameShapeBinary) |fn_name| {
             if (std.mem.eql(u8, name, fn_name)) {
@@ -1531,6 +1533,15 @@ const Sema = struct {
             const at = try self.checkExpr(args[0]);
             if (self.tyKind(at) != .sampler) return self.fail(args[0].getLoc(), "first argument to '{s}' must be a sampler", .{method});
             for (args[1..]) |a| _ = try self.checkExpr(a);
+            if (std.mem.eql(u8, method, "sample_compare")) {
+                const sc: Scalar = switch (bt.texSample) {
+                    .f32 => .f32,
+                    .f16 => .f16,
+                    .i32 => .i32,
+                    .u32 => .u32,
+                };
+                return self.scalarId(sc);
+            }
             return texVec;
         }
         if (std.mem.eql(u8, method, "read")) {

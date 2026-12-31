@@ -942,6 +942,21 @@ const Parser = struct {
                 base = node;
                 continue;
             }
+            if (self.at(.lbrace) and base.* == .ident) {
+                const t = self.bump();
+                var args: std.ArrayList(*ast.Expr) = .empty;
+                while (!self.at(.rbrace)) {
+                    if (self.at(.eof)) return self.rep.fail(t.loc, "unterminated brace initializer", .{});
+                    try args.append(self.alloc, try self.parseInitializer());
+                    if (self.eat(.comma)) continue;
+                    break;
+                }
+                _ = try self.expect(.rbrace, "'}'");
+                const node = try self.alloc.create(ast.Expr);
+                node.* = .{ .call = .{ .loc = t.loc, .callee = base, .args = args.items } };
+                base = node;
+                continue;
+            }
             if (self.at(.lbracket)) {
                 const t = self.bump();
                 const idx = try self.parseExpr();
@@ -1154,6 +1169,7 @@ const Parser = struct {
         }
         if (self.atKw("enum")) {
             const startTok = self.bump();
+            if (self.atKw("class") or self.atKw("struct")) _ = self.bump();
             const nameTok = try self.expectIdent("enum name");
             try self.knownTypes.put(nameTok.text, {});
             var underlying: ?ast.TypeRef = null;

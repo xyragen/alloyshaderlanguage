@@ -194,6 +194,7 @@ pub const TypeArena = struct {
     scalarIds: [13]TypeId = undefined,
     samplerId: TypeId = 0,
     atomicId: TypeId = 0,
+    atomicIntId: TypeId = 0,
 
     pub fn init(alloc: std.mem.Allocator) !TypeArena {
         var self = TypeArena{
@@ -228,6 +229,7 @@ pub const TypeArena = struct {
         }
         self.samplerId = try self.add(Type{ .kind = .sampler, .name = "sampler" });
         self.atomicId = try self.add(Type{ .kind = .atomic, .scalar = .u32, .size = 4, .alignment = 4, .name = "atomic_uint" });
+        self.atomicIntId = try self.add(Type{ .kind = .atomic, .scalar = .i32, .size = 4, .alignment = 4, .name = "atomic_int" });
         return self;
     }
 
@@ -445,6 +447,10 @@ pub const TypeArena = struct {
         return self.atomicId;
     }
 
+    pub fn atomicInt(self: *const TypeArena) TypeId {
+        return self.atomicIntId;
+    }
+
     pub fn pointerPointee(self: *const TypeArena, id: TypeId) TypeId {
         return self.get(id).elem;
     }
@@ -553,6 +559,9 @@ pub fn texInfo(name: []const u8) ?TexName {
         .{ .n = "texture2d_array", .d = .d2Array },
         .{ .n = "texturecube_array", .d = .cubeArray },
         .{ .n = "depth2d", .d = .d2 },
+        .{ .n = "depth2d_array", .d = .d2Array },
+        .{ .n = "depthcube", .d = .cube },
+        .{ .n = "depthcube_array", .d = .cubeArray },
     };
     for (table) |e| {
         if (std.mem.eql(u8, name, e.n)) return .{ .dim = e.d };
