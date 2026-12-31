@@ -142,6 +142,7 @@ pub fn main(init: std.process.Init) !void {
         .target = target,
         .entry = entryPoint,
         .local_size = localSize,
+        .check_only = checkOnly,
     }) catch |err| {
         if (err == error.CompileError) std.process.exit(1);
         failExit("alloy: error: {s}\n", .{@errorName(err)});

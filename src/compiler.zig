@@ -25,6 +25,7 @@ pub const Options = struct {
     target: Target = .glsl,
     entry: ?[]const u8 = null,
     local_size: ?[3]u32 = null,
+    check_only: bool = false,
 };
 
 // Compiles Alloy shader source with explicit target options.
@@ -44,7 +45,7 @@ pub fn compileWithOptions(
     _ = try sema.analyze(alloc, &unit, rep);
     return switch (options.target) {
         .msl => codegen.generate(alloc, &unit),
-        .glsl => glsl.generate(alloc, &unit, rep, .{ .entry = options.entry, .local_size = options.local_size }),
+        .glsl => glsl.generate(alloc, &unit, rep, .{ .entry = options.entry, .local_size = options.local_size, .check_only = options.check_only }),
     };
 }
 
