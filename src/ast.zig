@@ -154,6 +154,7 @@ pub const Expr = union(enum) {
     index: struct { loc: Loc, base: *Expr, idx: *Expr },
     member: struct { loc: Loc, base: *Expr, name: []const u8, is_arrow: bool = false },
     cast: struct { loc: Loc, ty: TypeRef, operand: *Expr, is_bitcast: bool = false },
+    sizeofType: struct { loc: Loc, ty: TypeRef },
     initList: struct { loc: Loc, elems: []*Expr },
 
     pub fn getLoc(self: *const Expr) Loc {
@@ -234,12 +235,19 @@ pub const AliasDecl = struct {
     ty: TypeRef,
 };
 
+pub const StaticAssert = struct {
+    loc: Loc,
+    cond: *Expr,
+    msg: []const u8,
+};
+
 pub const TopDecl = union(enum) {
     struct_: StructDecl,
     func: FunctionDecl,
     global: VarDecl,
     alias: AliasDecl,
     enum_: EnumDecl,
+    static_assert: StaticAssert,
     raw: struct { loc: Loc, text: []const u8 },
 
     pub fn getLoc(self: *const TopDecl) Loc {
@@ -249,6 +257,7 @@ pub const TopDecl = union(enum) {
             .global => |d| d.loc,
             .alias => |d| d.loc,
             .enum_ => |d| d.loc,
+            .static_assert => |d| d.loc,
             .raw => |d| d.loc,
         };
     }
@@ -267,6 +276,7 @@ pub const Stmt = union(enum) {
     returnStmt: struct { loc: Loc, value: ?*Expr },
     breakStmt: struct { loc: Loc },
     continueStmt: struct { loc: Loc },
+    staticAssert: StaticAssert,
     empty: struct { loc: Loc },
 
     pub fn getLoc(self: *const Stmt) Loc {

@@ -531,17 +531,35 @@ const Parser = struct {
     fn looksLikeDirectInit(self: *const Parser, ty: ast.TypeRef) bool {
         if (!self.at(.lparen) or ty.ptrDepth != 0 or ty.isRef) return false;
         const t1 = self.peekAt(1);
+        var maybe = false;
         switch (t1.kind) {
-            .rparen, .number, .string, .lbrace, .minus, .plus, .bang, .tilde => return true,
+            .number, .string, .lbrace, .minus, .plus, .bang, .tilde => maybe = true,
             .ident => {
-                if (self.peekAt(2).kind == .colonColon) return true;
-                if (std.mem.eql(u8, ty.base, "sampler")) {
-                    return !(isQualifierWord(t1.text) or self.isTypeNameTok(t1) or std.mem.eql(u8, t1.text, "sampler"));
+                if (self.peekAt(2).kind == .colonColon) {
+                    maybe = true;
+                } else if (std.mem.eql(u8, ty.base, "sampler")) {
+                    maybe = !(isQualifierWord(t1.text) or self.isTypeNameTok(t1) or std.mem.eql(u8, t1.text, "sampler"));
                 }
-                return false;
             },
             else => return false,
         }
+        if (!maybe) return false;
+        // A direct initialized global ends with ';'. A function definition has a body.
+        var j: usize = 1;
+        var depth: u32 = 0;
+        var guard: u32 = 0;
+        while (guard < 256) : (guard += 1) {
+            const k = self.peekAt(j).kind;
+            if (k == .eof) return false;
+            if (k == .lparen) {
+                depth += 1;
+            } else if (k == .rparen) {
+                if (depth == 0) return self.peekAt(j + 1).kind == .semi;
+                depth -= 1;
+            }
+            j += 1;
+        }
+        return false;
     }
 
     fn isDeclStart(self: *const Parser) bool {
@@ -707,6 +725,12 @@ const Parser = struct {
             _ = try self.expect(.semi, "';'");
             const stmt = try self.alloc.create(ast.Stmt);
             stmt.* = .{ .continueStmt = .{ .loc = t.loc } };
+            return stmt;
+        }
+        if (self.atKw("static_assert")) {
+            const sa = try self.parseStaticAssert();
+            const stmt = try self.alloc.create(ast.Stmt);
+            stmt.* = .{ .staticAssert = sa };
             return stmt;
         }
         if (self.at(.semi)) {
@@ -943,6 +967,16 @@ const Parser = struct {
             node.* = .{ .charLit = .{ .loc = t.loc, .text = t.text } };
             return node;
         }
+        if (t.kind == .ident and std.mem.eql(u8, t.text, "sizeof")) {
+            _ = self.bump();
+            _ = try self.expect(.lparen, "'('");
+            const q = ast.Qualifiers{};
+            const ty = try self.parseTypeRef(q);
+            _ = try self.expect(.rparen, "')'");
+            const node = try self.alloc.create(ast.Expr);
+            node.* = .{ .sizeofType = .{ .loc = t.loc, .ty = ty } };
+            return node;
+        }
         if (t.kind == .ident and (std.mem.eql(u8, t.text, "static_cast") or std.mem.eql(u8, t.text, "reinterpret_cast") or std.mem.eql(u8, t.text, "const_cast") or std.mem.eql(u8, t.text, "as_type"))) {
             const isBitcast = std.mem.eql(u8, t.text, "as_type");
             _ = self.bump();
@@ -990,6 +1024,19 @@ const Parser = struct {
         }
         if (t.kind == .lbrace) return self.parseInitList();
         return self.rep.fail(t.loc, "expected expression before '{s}'", .{t.text});
+    }
+
+    fn parseStaticAssert(self: *Parser) !ast.StaticAssert {
+        const t = try self.expectKw("static_assert");
+        _ = try self.expect(.lparen, "'('");
+        const cond = try self.parseAssignment();
+        _ = try self.expect(.comma, "','");
+        const msgTok = self.peek();
+        if (msgTok.kind != .string) return self.rep.fail(msgTok.loc, "static_assert needs a string message", .{});
+        _ = self.bump();
+        _ = try self.expect(.rparen, "')'");
+        _ = try self.expect(.semi, "';'");
+        return .{ .loc = t.loc, .cond = cond, .msg = msgTok.text };
     }
 
     const Prefix = struct {
@@ -1040,6 +1087,11 @@ const Parser = struct {
         if (self.at(.rawLine)) {
             const t = self.bump();
             try decls.append(self.alloc, .{ .raw = .{ .loc = t.loc, .text = t.text } });
+            return;
+        }
+        if (self.atKw("static_assert")) {
+            const sa = try self.parseStaticAssert();
+            try decls.append(self.alloc, .{ .static_assert = sa });
             return;
         }
         const prefix = try self.parseTopPrefix();
