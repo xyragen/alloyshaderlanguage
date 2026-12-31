@@ -175,7 +175,9 @@ fn printExpr(w: *Writer, e: *const ast.Expr, minPrec: u8) anyerror!void {
                 },
                 else => {
                     try w.writeAll(u.op.text());
-                    try printExpr(w, u.operand, 13);
+                    // level 14 keeps nested prefix unary operators apart from
+                    // one another so expressions such as -(-x) stay valid
+                    try printExpr(w, u.operand, 14);
                 },
             }
         },
@@ -213,14 +215,22 @@ fn printExpr(w: *Writer, e: *const ast.Expr, minPrec: u8) anyerror!void {
         },
         .member => |m| {
             try printExpr(w, m.base, 15);
-            try w.writeByte('.');
+            try w.writeAll(if (m.is_arrow) "->" else ".");
             try w.writeAll(m.name);
         },
         .cast => |c| {
-            try w.writeByte('(');
-            try printTypeRef(w, &c.ty);
-            try w.writeByte(')');
-            try printExpr(w, c.operand, 13);
+            if (c.is_bitcast) {
+                try w.writeAll("as_type<");
+                try printTypeRef(w, &c.ty);
+                try w.writeAll(">(");
+                try printExpr(w, c.operand, 1);
+                try w.writeByte(')');
+            } else {
+                try w.writeByte('(');
+                try printTypeRef(w, &c.ty);
+                try w.writeByte(')');
+                try printExpr(w, c.operand, 13);
+            }
         },
         .initList => |il| {
             try w.writeAll("{ ");
@@ -531,7 +541,12 @@ fn printStruct(w: *Writer, sd: *const ast.StructDecl, depth: u32) anyerror!void 
 
 fn printEnum(w: *Writer, ed: *const ast.EnumDecl, depth: u32) anyerror!void {
     try writeIndent(w, depth);
-    try w.print("enum {s} {{\n", .{ed.name});
+    try w.print("enum {s}", .{ed.name});
+    if (ed.underlying) |*ut| {
+        try w.writeAll(" : ");
+        try printTypeRef(w, ut);
+    }
+    try w.writeAll(" {\n");
     for (ed.members, 0..) |m, idx| {
         try writeIndent(w, depth + 1);
         try w.writeAll(m.name);
