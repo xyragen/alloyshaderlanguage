@@ -306,6 +306,12 @@ const Sema = struct {
             .cast => |c| {
                 return try self.evalConst(c.operand);
             },
+            .sizeofType => |st| {
+                const id = try self.resolveTypeBase(&st.ty);
+                const t = self.arena.get(id).*;
+                if (t.kind == .void_) return self.fail(st.loc, "sizeof(void) is not valid", .{});
+                return @intCast(t.size);
+            },
             else => return self.fail(e.getLoc(), "expression is not a constant integer", .{}),
         }
     }
@@ -1630,6 +1636,11 @@ const Sema = struct {
             .assign => return self.checkAssign(e),
             .ternary => return self.checkTernary(e),
             .cast => return self.checkCast(e),
+            .sizeofType => |st| {
+                const id = try self.resolveTypeBase(&st.ty);
+                if (self.tyKind(id) == .void_) return self.fail(st.loc, "sizeof(void) is not valid", .{});
+                return self.u32Ty();
+            },
             .call => return self.checkCall(e),
             .member => |m| {
                 const bt = try self.checkExpr(m.base);
@@ -1729,6 +1740,10 @@ const Sema = struct {
             },
             .continueStmt => |c| {
                 if (self.loopDepth == 0) return self.fail(c.loc, "'continue' outside of a loop", .{});
+            },
+            .staticAssert => |sa| {
+                const v = try self.evalConst(sa.cond);
+                if (v == 0) return self.fail(sa.loc, "static_assert failed: {s}", .{sa.msg});
             },
             .empty => {},
         }
@@ -2049,9 +2064,22 @@ const Sema = struct {
         self.currentName = "";
     }
 
+    fn checkStaticAsserts(self: *Sema) !void {
+        for (self.unit.decls) |*d| {
+            switch (d.*) {
+                .static_assert => |sa| {
+                    const v = try self.evalConst(sa.cond);
+                    if (v == 0) return self.fail(sa.loc, "static_assert failed: {s}", .{sa.msg});
+                },
+                else => {},
+            }
+        }
+    }
+
     fn run(self: *Sema) !void {
         try self.collectTypes();
         try self.resolveAllStructs();
+        try self.checkStaticAsserts();
         try self.collectFunctions();
         try self.collectGlobals();
         for (self.funcs.items) |*f| {
