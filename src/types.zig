@@ -144,7 +144,6 @@ pub const AttrKind = enum {
     front_facing,
     sample_id,
     max_total_threads_per_threadgroup,
-    depth,
     vertex,
     fragment,
     kernel,
@@ -381,8 +380,8 @@ pub const TypeArena = struct {
             .kind = .pointer,
             .elem = pointee,
             .space = space,
-            .size = 0,
-            .alignment = 1,
+            .size = 8,
+            .alignment = 8,
         });
     }
 
@@ -399,7 +398,7 @@ pub const TypeArena = struct {
     }
 
     // Computes field offsets and struct size and alignment.
-    pub fn finishStruct(self: *TypeArena, id: TypeId, fields: []const Field) !void {
+    pub fn finishStruct(self: *TypeArena, id: TypeId, fields: []Field) !void {
         var offset: u32 = 0;
         var maxAlign: u32 = 1;
         var hasUnsized = false;

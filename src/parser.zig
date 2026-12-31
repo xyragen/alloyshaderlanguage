@@ -173,8 +173,8 @@ const Parser = struct {
     fn parseAttrs(self: *Parser) ![]types.AttrVal {
         var attrs: std.ArrayList(types.AttrVal) = .empty;
         while (self.isAttrStart()) {
-            _ = self.expect(.lbracket, "'['");
-            _ = self.expect(.lbracket, "'['");
+            _ = try self.expect(.lbracket, "'['");
+            _ = try self.expect(.lbracket, "'['");
             while (true) {
                 const nameTok = try self.expectIdent("attribute name");
                 var attr = types.AttrVal{ .kind = .none };
@@ -403,7 +403,7 @@ const Parser = struct {
 
     fn parseArrayDims(self: *Parser) ![]*ast.Expr {
         var dims: std.ArrayList(*ast.Expr) = .empty;
-        while (self.at(.lbracket)) {
+        while (self.at(.lbracket) and self.peekAt(1).kind != .lbracket) {
             _ = self.bump();
             const e = try self.parseExpr();
             _ = try self.expect(.rbracket, "']'");
@@ -487,12 +487,32 @@ const Parser = struct {
         return params.items;
     }
 
+    fn parseDirectInit(self: *Parser, loc: diag.Loc, typeName: []const u8) anyerror!*ast.Expr {
+        _ = try self.expect(.lparen, "'('");
+        var args: std.ArrayList(*ast.Expr) = .empty;
+        if (!self.at(.rparen)) {
+            while (true) {
+                try args.append(self.alloc, try self.parseAssignment());
+                if (self.eat(.comma)) continue;
+                break;
+            }
+        }
+        _ = try self.expect(.rparen, "')'");
+        const callee = try self.alloc.create(ast.Expr);
+        callee.* = .{ .ident = .{ .loc = loc, .name = typeName } };
+        const node = try self.alloc.create(ast.Expr);
+        node.* = .{ .call = .{ .loc = loc, .callee = callee, .args = args.items } };
+        return node;
+    }
+
     fn makeVarDecl(self: *Parser, attrs: []types.AttrVal, quals: ast.Qualifiers, ty: ast.TypeRef) !*ast.VarDecl {
         const nameTok = try self.expectIdent("variable name");
         const dims = try self.parseArrayDims();
         var initExpr: ?*ast.Expr = null;
         if (self.eat(.assign)) {
             initExpr = try self.parseInitializer();
+        } else if (self.at(.lparen)) {
+            initExpr = try self.parseDirectInit(nameTok.loc, ty.base);
         }
         const v = try self.alloc.create(ast.VarDecl);
         v.* = .{
@@ -1039,7 +1059,7 @@ const Parser = struct {
             try self.knownTypes.put(nameTok.text, {});
             if (self.eat(.colon)) {
                 // underlying type, resolved by sema as integer
-                var q = ast.Qualifiers{};
+                const q = ast.Qualifiers{};
                 _ = try self.parseTypeRef(q);
             }
             _ = try self.expect(.lbrace, "'{'");
@@ -1082,6 +1102,10 @@ const Parser = struct {
                 while (true) {
                     const ft = try self.expectIdent("field name");
                     const dims = try self.parseArrayDims();
+                    if (self.isAttrStart()) {
+                        const a = try self.parseAttrs();
+                        try fattrs.appendSlice(self.alloc, a);
+                    }
                     try fields.append(self.alloc, .{
                         .loc = ft.loc,
                         .attrs = fattrs.items,
@@ -1109,7 +1133,11 @@ const Parser = struct {
 
         const ty = try self.parseTypeRef(prefix.quals);
         const nameTok = try self.expectIdent("declaration name");
-        if (self.at(.lparen)) {
+        const samplerInit = self.at(.lparen) and std.mem.eql(u8, ty.base, "sampler") and ty.ptrDepth == 0 and !ty.isRef and blk: {
+            const t1 = self.peekAt(1);
+            break :blk !(t1.kind == .ident and (isQualifierWord(t1.text) or self.isTypeNameTok(t1) or std.mem.eql(u8, t1.text, "sampler")));
+        };
+        if (self.at(.lparen) and !samplerInit) {
             const params = try self.parseParamList();
             var body: ?*ast.Stmt = null;
             if (self.eat(.semi)) {
@@ -1133,10 +1161,27 @@ const Parser = struct {
             } });
             return;
         }
+        if (samplerInit) {
+            const initExpr = try self.parseDirectInit(nameTok.loc, ty.base);
+            _ = try self.expect(.semi, "';'");
+            const v = try self.alloc.create(ast.VarDecl);
+            v.* = .{
+                .loc = nameTok.loc,
+                .attrs = prefix.attrs,
+                .quals = prefix.quals,
+                .ty = ty,
+                .name = nameTok.text,
+                .nameLoc = nameTok.loc,
+                .arrayDims = &.{},
+                .init = initExpr,
+            };
+            try decls.append(self.alloc, .{ .global = v.* });
+            return;
+        }
         // global variable declaration (possibly several declarators)
         var first = true;
         while (true) {
-            var declTy = ty;
+            const declTy = ty;
             var declName = nameTok.text;
             var declLoc = nameTok.loc;
             if (!first) {

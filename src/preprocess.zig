@@ -57,7 +57,7 @@ fn trimSpace(s: []const u8) []const u8 {
 }
 
 fn trimLeft(s: []const u8) []const u8 {
-    return std.mem.trimLeft(u8, s, " \t\r");
+    return std.mem.trimStart(u8, s, " \t\r");
 }
 
 // Removes comments and normalizes line endings while preserving line count.
@@ -206,7 +206,7 @@ const Prep = struct {
         self.out.append(self.alloc, '\n') catch {};
         self.lines.append(self.alloc, .{ .file = file, .line = line }) catch {};
         self.sync();
-        const loc = diag.Loc{ .line = @intCast(self.lines.items.len), .col = col if col > 0 else 1 };
+        const loc = diag.Loc{ .line = @intCast(self.lines.items.len), .col = (if (col > 0) col else 1) };
         return self.rep.fail(loc, fmt, args);
     }
 
@@ -215,7 +215,7 @@ const Prep = struct {
         return self.conds.items[self.conds.items.len - 1].active;
     }
 
-    fn processFile(self: *Prep, fileIdx: u32, src: []const u8) !void {
+    fn processFile(self: *Prep, fileIdx: u32, src: []const u8) (std.mem.Allocator.Error || diag.CompileError)!void {
         if (self.depth > 64) {
             return self.failLine(fileIdx, 1, 1, "include nesting is too deep", .{});
         }
@@ -269,7 +269,7 @@ const Prep = struct {
         }
     }
 
-    fn directive(self: *Prep, fileIdx: u32, lineNo: u32, line: []const u8, conds: *std.ArrayList(Cond)) !void {
+    fn directive(self: *Prep, fileIdx: u32, lineNo: u32, line: []const u8, conds: *std.ArrayList(Cond)) (std.mem.Allocator.Error || diag.CompileError)!void {
         var i: usize = 1;
         while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
         const nameStart = i;
@@ -282,7 +282,10 @@ const Prep = struct {
             var val = false;
             if (parent) {
                 if (std.mem.eql(u8, dname, "if")) {
-                    val = (try self.evalIf(rest)) != 0;
+                    val = self.evalIf(rest) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        return self.failLine(fileIdx, lineNo, 1, "invalid #if expression", .{});
+                    };
                 } else {
                     var j: usize = 0;
                     while (j < rest.len and isIdentChar(rest[j])) : (j += 1) {}
@@ -303,7 +306,10 @@ const Prep = struct {
             if (!top.parent_active or top.taken) {
                 top.active = false;
             } else {
-                const val = (try self.evalIf(rest)) != 0;
+                const val = self.evalIf(rest) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return self.failLine(fileIdx, lineNo, 1, "invalid #elif expression", .{});
+                };
                 top.active = val;
                 top.taken = val;
             }
@@ -368,8 +374,9 @@ const Prep = struct {
         if (std.mem.eql(u8, dname, "include")) {
             if (rest.len == 0) return self.failLine(fileIdx, lineNo, 1, "expected file name after #include", .{});
             if (rest[0] == '<') {
-                const close = std.mem.indexOfScalar(u8, rest, '>') orelse
+                if (std.mem.indexOfScalar(u8, rest, '>') == null) {
                     return self.failLine(fileIdx, lineNo, 1, "unterminated system include", .{});
+                }
                 try self.emitLine(fileIdx, lineNo, trimSpace(line));
                 return;
             }

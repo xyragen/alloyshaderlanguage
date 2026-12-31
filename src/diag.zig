@@ -58,6 +58,7 @@ pub const CompileError = error{CompileError};
 pub const Reporter = struct {
     sm: *const SourceMap,
     errors: u32 = 0,
+    quiet: bool = false,
 
     pub fn fail(self: *Reporter, loc: Loc, comptime fmt: []const u8, args: anytype) CompileError {
         self.print(loc, fmt, args);
@@ -66,6 +67,7 @@ pub const Reporter = struct {
     }
 
     pub fn print(self: *const Reporter, loc: Loc, comptime fmt: []const u8, args: anytype) void {
+        if (self.quiet) return;
         const mapped = self.sm.resolve(loc.line);
         const fname = if (mapped.file < self.sm.files.len) self.sm.files[mapped.file].name else "<unknown>";
         var msg: [1024]u8 = undefined;
