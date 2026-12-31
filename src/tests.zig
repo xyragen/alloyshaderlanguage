@@ -18,12 +18,38 @@ test {
     _ = @import("parser.zig");
     _ = @import("sema.zig");
     _ = @import("codegen.zig");
+    _ = @import("glsl.zig");
 }
 
 fn compileSource(arena: std.mem.Allocator, src: []const u8) ![]const u8 {
     var dummy = diag.SourceMap{};
     var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
     return compiler.compile(arena, "test.asl", src, null, &rep);
+}
+
+fn compileGlslOk(arena: std.mem.Allocator, src: []const u8, entry: ?[]const u8) ![]const u8 {
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    const out = try compiler.compileWithOptions(arena, "test.asl", src, null, &rep, .{
+        .target = .glsl,
+        .entry = entry,
+        .local_size = .{ 8, 4, 1 },
+    });
+    try std.testing.expectEqual(@as(u32, 0), rep.errors);
+    return out;
+}
+
+fn expectGlslError(src: []const u8, entry: ?[]const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var dummy = diag.SourceMap{};
+    var rep = diag.Reporter{ .sm = &dummy, .quiet = true };
+    const result = compiler.compileWithOptions(arena_state.allocator(), "test.asl", src, null, &rep, .{
+        .target = .glsl,
+        .entry = entry,
+    });
+    try std.testing.expectError(error.CompileError, result);
+    try std.testing.expect(rep.errors > 0);
 }
 
 fn expectCompileError(src: []const u8) !void {
@@ -634,6 +660,102 @@ test "macro stringize and token paste" {
     ;
     const out = try compileOk(arena, src);
     try std.testing.expect(std.mem.indexOf(u8, out, "float MyValue(float x)") != null);
+}
+
+test "glsl vertex and fragment entry points" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\struct VertexIn {
+        \\    [[attribute(0)]] float3 position;
+        \\    [[attribute(1)]] float2 uv;
+        \\};
+        \\struct VertexOut {
+        \\    float4 position [[position]];
+        \\    float2 uv;
+        \\};
+        \\vertex VertexOut vertexMain(VertexIn in [[stage_in]], constant float4x4& mvp [[buffer(0)]]) {
+        \\    VertexOut out;
+        \\    out.position = mvp * float4(in.position, 1.0);
+        \\    out.uv = in.uv;
+        \\    return out;
+        \\}
+        \\fragment float4 fragmentMain(VertexOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {
+        \\    return tex.sample(samp, in.uv);
+        \\}
+    ;
+    const vert = try compileGlslOk(arena, src, "vertexMain");
+    try std.testing.expect(std.mem.indexOf(u8, vert, "#version 450\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vert, "layout(set = 0, binding = 0, std140) uniform AlloyBlock_mvp { mat4x4 mvp; };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vert, "layout(location = 0) in vec3 _in_position;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vert, "layout(location = 0) out vec2 _out_uv;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vert, "VertexOut vertexMain(VertexIn in_)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vert, "gl_Position = _ret.position;") != null);
+    const frag = try compileGlslOk(arena, src, "fragmentMain");
+    try std.testing.expect(std.mem.indexOf(u8, frag, "layout(set = 1, binding = 0) uniform texture2D tex;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frag, "layout(set = 2, binding = 0) uniform sampler samp;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frag, "texture(sampler2D(tex, samp), in_.uv)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frag, "_alloy_color = vec4(fragmentMain(in_));") != null);
+}
+
+test "glsl compute kernel buffers textures and atomics" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\kernel void compute(texture2d<float, access::read> input [[texture(0)]],
+        \\                    device float* output [[buffer(0)]],
+        \\                    device atomic_uint* counter [[buffer(1)]],
+        \\                    uint gid [[thread_position_in_grid]]) {
+        \\    float v = input.read(uint2(gid, 0), 0).x;
+        \\    output[gid] = v * 2.0;
+        \\    atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "layout(set = 1, binding = 0) uniform texture2D input_;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "layout(set = 0, binding = 0, std430) buffer AlloyBlock_output_ { float output_[]; };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "texelFetch(input_, ivec2(uvec2(gid, 0)), int(0))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "atomicAdd(counter[0], uint(1));") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "compute(gl_GlobalInvocationID.x);") != null);
+}
+
+test "glsl rejects multiple entry points and helper pointers" {
+    try expectGlslError(
+        \\vertex float4 v() { return float4(0.0); }
+        \\fragment float4 f() { return float4(1.0); }
+    , null);
+    try expectGlslError(
+        \\float first(device float* d) { return d[0]; }
+        \\fragment float4 frag(device float* d [[buffer(0)]]) { return float4(first(d)); }
+    , null);
+}
+
+test "glsl lowers enums samplers booleans and bitcasts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        \\enum Mode : uint { NONE = 0, FAST = 1 };
+        \\constant int N = 4;
+        \\fragment float4 frag(float4 pos [[position]], texture2d<float> tex [[texture(0)]]) {
+        \\    float4 c = tex.sample(linearSampler, pos.xy);
+        \\    uint bits = as_type<uint>(c.x);
+        \\    bool ok = all((c > 0.0) & (pos < 1.0));
+        \\    float4 r = Mode::FAST == N ? c : float4(float(bits));
+        \\    return r + float(sizeof(float4));
+        \\}
+    ;
+    const out = try compileGlslOk(arena, src, null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "const uint Mode_FAST = 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "uniform sampler linearSampler;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "texture(sampler2D(tex, linearSampler), pos.xy)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "floatBitsToUint(c.x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "greaterThan(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float(16)") != null);
 }
 
 test "nested vector and matrix templates" {
