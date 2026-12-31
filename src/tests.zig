@@ -522,6 +522,32 @@ test "unary minus does not merge with negative operands" {
     try std.testing.expect(std.mem.indexOf(u8, out, "-(-x) + -(-x)") != null);
 }
 
+test "sizeof and static_assert" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src =
+        \\struct Packet { float4 a; float2 b; };
+        \\static_assert(sizeof(float4) == 16, "float4 size");
+        \\static_assert(sizeof(Packet) == 32, "packet size");
+        \\float f() {
+        \\    static_assert(sizeof(uint) == 4, "uint size");
+        \\    return sizeof(float3) > 0 ? 1.0 : 0.0;
+        \\}
+    ;
+    const out = try compileOk(arena, src);
+    try std.testing.expect(std.mem.indexOf(u8, out, "static_assert") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return sizeof(float3) > 0 ? 1.0 : 0.0;") != null);
+}
+
+test "rejects failing static_assert" {
+    try expectCompileError("static_assert(sizeof(float3) == 8, \"bad size\");");
+}
+
+test "rejects unknown type in sizeof" {
+    try expectCompileError("uint f() { return sizeof(Missing); }");
+}
+
 test "nested vector and matrix templates" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

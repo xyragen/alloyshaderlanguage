@@ -49,6 +49,8 @@ Run the tests with `zig build test`.
 - `constant` address space buffers are read only.
 - Included files can use `#pragma once` as an include guard.
 - Enums can declare an integer underlying type, for example `enum Flags : uint`.
+- `sizeof(Type)` works in constant expressions. `static_assert(cond, "message")`
+  is checked at compile time at file scope and inside functions.
 
 ## Compiler library API
 
