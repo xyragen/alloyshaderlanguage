@@ -24,6 +24,9 @@ const VarInfo = struct {
 
 const ParamInfo = struct {
     ty: TypeId,
+    callTy: TypeId,
+    isRef: bool = false,
+    refConst: bool = false,
     name: ?[]const u8,
 };
 
@@ -1517,21 +1520,25 @@ const Sema = struct {
             if (bt.texAccess != .sample) {
                 return self.fail(loc, "texture method '{s}' requires access::sample", .{method});
             }
-            if (args.len < 1) return self.fail(loc, "texture method '{s}' expects a sampler argument", .{method});
+            const minArgs: usize = if (std.mem.eql(u8, method, "sample_grad")) 4 else if (std.mem.eql(u8, method, "sample_compare") or std.mem.eql(u8, method, "gather_compare")) 3 else 2;
+            const maxArgs: usize = if (std.mem.eql(u8, method, "sample")) 4 else if (std.mem.eql(u8, method, "sample_bias") or std.mem.eql(u8, method, "sample_level")) 3 else if (std.mem.eql(u8, method, "sample_compare") or std.mem.eql(u8, method, "sample_grad")) 4 else if (std.mem.eql(u8, method, "gather")) 5 else 6;
+            if (args.len < minArgs or args.len > maxArgs) {
+                return self.fail(loc, "texture method '{s}' expects between {d} and {d} arguments, found {d}", .{ method, minArgs, maxArgs, args.len });
+            }
             const at = try self.checkExpr(args[0]);
             if (self.tyKind(at) != .sampler) return self.fail(args[0].getLoc(), "first argument to '{s}' must be a sampler", .{method});
-            if (std.mem.eql(u8, method, "gather") or std.mem.eql(u8, method, "gather_compare")) return texVec;
+            for (args[1..]) |a| _ = try self.checkExpr(a);
             return texVec;
         }
         if (std.mem.eql(u8, method, "read")) {
             if (bt.texAccess == .write) return self.fail(loc, "texture method 'read' cannot be used with access::write", .{});
-            if (args.len < 1) return self.fail(loc, "texture method 'read' expects coordinates", .{});
+            if (args.len < 1 or args.len > 3) return self.fail(loc, "texture method 'read' expects between 1 and 3 arguments, found {d}", .{args.len});
             for (args) |a| _ = try self.checkExpr(a);
             return texVec;
         }
         if (std.mem.eql(u8, method, "write")) {
             if (bt.texAccess == .read or bt.texAccess == .sample) return self.fail(loc, "texture method 'write' requires access::write or access::read_write", .{});
-            if (args.len < 1) return self.fail(loc, "texture method 'write' expects a value and coordinates", .{});
+            if (args.len < 2 or args.len > 4) return self.fail(loc, "texture method 'write' expects between 2 and 4 arguments, found {d}", .{args.len});
             for (args) |a| _ = try self.checkExpr(a);
             return self.arena.voidTy();
         }
@@ -1587,6 +1594,7 @@ const Sema = struct {
         if (self.funcByName.get(name)) |cands| {
             var best: ?usize = null;
             var bestScore: u32 = 0;
+            var tie = false;
             for (cands.items) |fi| {
                 const f = self.funcs.items[fi];
                 if (f.params.len != c.args.len) continue;
@@ -1594,9 +1602,19 @@ const Sema = struct {
                 var ok = true;
                 for (f.params, c.args) |p, a| {
                     const at = try self.checkExpr(a);
-                    if (at == p.ty) {
+                    if (p.isRef) {
+                        if (!self.isLValue(a)) {
+                            ok = false;
+                            break;
+                        }
+                        if (!p.refConst and self.isConstLValue(a)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (at == p.callTy) {
                         score += 2;
-                    } else if (self.canImplicitConvert(at, p.ty)) {
+                    } else if (self.canImplicitConvert(at, p.callTy)) {
                         score += 1;
                     } else {
                         ok = false;
@@ -1607,9 +1625,15 @@ const Sema = struct {
                 if (best == null or score > bestScore) {
                     best = fi;
                     bestScore = score;
+                    tie = false;
+                } else if (score == bestScore) {
+                    tie = true;
                 }
             }
-            if (best) |fi| return self.funcs.items[fi].ret;
+            if (best) |fi| {
+                if (tie) return self.fail(c.loc, "ambiguous call to overloaded function '{s}'", .{name});
+                return self.funcs.items[fi].ret;
+            }
             // overload set exists but no match: build a diagnostic
             return self.fail(c.loc, "no matching overload for function '{s}' with {d} arguments", .{ name, c.args.len });
         }
@@ -1660,12 +1684,23 @@ const Sema = struct {
     // ---------- statements ----------
 
     fn checkVarDecl(self: *Sema, v: *const ast.VarDecl) anyerror!void {
-        const ty = try self.resolveTypeWithDims(&v.ty, v.arrayDims);
-        if (self.tyKind(ty) == .void_) return self.fail(v.loc, "variable '{s}' cannot have type void", .{v.name});
-        if (v.init) |initExpr| {
-            try self.checkInitializer(initExpr, ty);
-        } else if (v.quals.isConst and !v.quals.isConstexpr) {
-            return self.fail(v.loc, "const variable '{s}' requires an initializer", .{v.name});
+        var ty: TypeId = undefined;
+        if (std.mem.eql(u8, v.ty.base, "auto")) {
+            if (v.ty.ptrDepth != 0 or v.ty.isRef or v.arrayDims.len != 0) {
+                return self.fail(v.loc, "'auto' cannot be used with pointers, references or array dimensions", .{});
+            }
+            const initExpr = v.init orelse return self.fail(v.loc, "'auto' variable '{s}' needs an initializer", .{v.name});
+            if (initExpr.* == .initList) return self.fail(v.loc, "'auto' variable '{s}' cannot use an initializer list", .{v.name});
+            ty = try self.checkExpr(initExpr);
+            if (self.tyKind(ty) == .void_) return self.fail(v.loc, "variable '{s}' cannot have type void", .{v.name});
+        } else {
+            ty = try self.resolveTypeWithDims(&v.ty, v.arrayDims);
+            if (self.tyKind(ty) == .void_) return self.fail(v.loc, "variable '{s}' cannot have type void", .{v.name});
+            if (v.init) |initExpr| {
+                try self.checkInitializer(initExpr, ty);
+            } else if (v.quals.isConst and !v.quals.isConstexpr) {
+                return self.fail(v.loc, "const variable '{s}' requires an initializer", .{v.name});
+            }
         }
         try self.declareVar(v.name, .{ .ty = ty, .isConst = v.quals.isConst, .loc = v.loc }, v.loc);
     }
@@ -1766,6 +1801,18 @@ const Sema = struct {
         return false;
     }
 
+    fn builtinAllowedInStage(kind: types.AttrKind, stage: types.Stage) bool {
+        return switch (kind) {
+            .vertex_id, .instance_id, .vertex_index, .instance_index => stage == .vertex,
+            .front_facing, .sample_id, .position, .point_size => stage == .fragment,
+            .thread_position_in_grid, .threadgroup_position_in_grid, .thread_position_in_threadgroup,
+            .threads_per_threadgroup, .threadgroups_per_grid, .thread_index_in_threadgroup,
+            .thread_index_in_simdgroup, .threads_per_simdgroup, .simdgroup_index_in_threadgroup,
+            .max_total_threads_per_threadgroup => stage == .kernel,
+            else => true,
+        };
+    }
+
     fn validateStageInStruct(self: *Sema, ty: TypeId, decl: *const ast.StructDecl, stage: types.Stage, loc: diag.Loc) anyerror!void {
         _ = loc;
         const t = self.arena.get(ty).*;
@@ -1787,9 +1834,20 @@ const Sema = struct {
                         if (indexInList(attrIndices.items, a.idx)) return self.fail(f.loc, "duplicate vertex attribute index {d} in stage_in struct", .{a.idx});
                         try attrIndices.append(self.alloc, a.idx);
                     },
-                    .user, .position, .point_size, .color, .depth, .front_facing, .sample_id, .flat => bindingCount += 1,
+                    .user, .color, .depth, .flat => bindingCount += 1,
+                    .position, .point_size, .front_facing, .sample_id => {
+                        if (!builtinAllowedInStage(a.kind, stage)) {
+                            return self.fail(f.loc, "attribute [[{s}]] is not valid in a {s} stage_in struct", .{ @tagName(a.kind), @tagName(stage) });
+                        }
+                        bindingCount += 1;
+                    },
                     else => {
-                        if (a.isBuiltinStageIn()) bindingCount += 1;
+                        if (a.isBuiltinStageIn()) {
+                            if (!builtinAllowedInStage(a.kind, stage)) {
+                                return self.fail(f.loc, "attribute [[{s}]] is not valid in a {s} stage_in struct", .{ @tagName(a.kind), @tagName(stage) });
+                            }
+                            bindingCount += 1;
+                        }
                     },
                 }
             }
@@ -1874,7 +1932,12 @@ const Sema = struct {
                     },
                     .user => bindingCount += 1,
                     else => {
-                        if (a.isBuiltinStageIn()) bindingCount += 1;
+                        if (a.isBuiltinStageIn()) {
+                            if (!builtinAllowedInStage(a.kind, f.stage)) {
+                                return self.fail(param.loc, "attribute [[{s}]] is not valid in a {s} function", .{ @tagName(a.kind), @tagName(f.stage) });
+                            }
+                            bindingCount += 1;
+                        }
                     },
                 }
             }
@@ -1981,7 +2044,18 @@ const Sema = struct {
             for (fp.params) |p| {
                 const pty = try self.resolveTypeWithDims(&p.ty, p.arrayDims);
                 if (self.tyKind(pty) == .void_) return self.fail(p.loc, "parameter cannot have type void", .{});
-                try params.append(self.alloc, .{ .ty = pty, .name = p.name });
+                var callTy = pty;
+                var isRef = false;
+                var refConst = false;
+                if (p.ty.isRef) {
+                    isRef = true;
+                    const pt = self.arena.get(pty).*;
+                    if (pt.kind == .pointer) {
+                        callTy = pt.elem;
+                        refConst = p.quals.isConst or pt.space == .uniform;
+                    }
+                }
+                try params.append(self.alloc, .{ .ty = pty, .callTy = callTy, .isRef = isRef, .refConst = refConst, .name = p.name });
             }
             const owned = try params.toOwnedSlice(self.alloc);
             // check for duplicate signature
@@ -2040,17 +2114,11 @@ const Sema = struct {
         defer self.popScope();
         for (decl.params, f.params) |p, pi| {
             if (p.name) |pn| {
-                var vty = pi.ty;
-                // A reference parameter acts as its pointee inside the body.
-                if (p.ty.isRef) {
-                    const pt = self.arena.get(pi.ty).*;
-                    if (pt.kind == .pointer) vty = pt.elem;
-                }
-                var isConst = p.quals.isConst;
+                var isConst = p.quals.isConst or (pi.isRef and pi.refConst);
                 // The constant address space is read only.
                 const declaredTy = self.arena.get(pi.ty).*;
                 if (declaredTy.kind == .pointer and declaredTy.space == .uniform) isConst = true;
-                try self.declareVar(pn, .{ .ty = vty, .isConst = isConst, .loc = p.loc }, p.loc);
+                try self.declareVar(pn, .{ .ty = pi.callTy, .isConst = isConst, .loc = p.loc }, p.loc);
             }
         }
         self.currentRet = f.ret;
